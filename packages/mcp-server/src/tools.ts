@@ -1,0 +1,409 @@
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { z } from 'zod';
+import {
+  SchematicBlueprintSchema,
+  parseBlueprint,
+  type SchematicBlueprint,
+} from '@easyeda-ee-mcp/shared';
+import { layoutSchematic, renderSchematicSvg } from '@easyeda-ee-mcp/ee-layout';
+import { formatVerificationReport, verifySchematic } from '@easyeda-ee-mcp/ee-verifier';
+import { BridgeError, type EasyEdaBridgeServer } from './bridgeServer.js';
+
+function jsonResult(data: unknown, isError: boolean = false) {
+  return {
+    isError,
+    content: [
+      {
+        type: 'text' as const,
+        text: JSON.stringify(data, null, 2),
+      },
+    ],
+  };
+}
+
+function formatErrorResult(err: unknown) {
+  if (err instanceof BridgeError) {
+    return jsonResult({ ok: false, code: err.code, message: err.message }, true);
+  }
+  if (err instanceof z.ZodError) {
+    return jsonResult(
+      {
+        ok: false,
+        code: 'BLUEPRINT_VALIDATION_ERROR',
+        issues: err.issues.map((i) => ({ path: i.path.join('.'), message: i.message })),
+      },
+      true,
+    );
+  }
+  const message = err instanceof Error ? err.message : String(err);
+  return jsonResult({ ok: false, code: 'INTERNAL_ERROR', message }, true);
+}
+
+const REFERENCE_BLUEPRINT: SchematicBlueprint = {
+  title: 'ESP32-S3 Minimal Reference',
+  revision: '1.0',
+  author: 'easyeda-ee-mcp',
+  blocks: [
+    {
+      id: 'power',
+      title: 'Power Supply (5V to 3V3)',
+      role: 'power',
+      components: [
+        {
+          ref: 'U1',
+          kind: 'ic',
+          value: 'AP2112K-3.3',
+          lcsc: 'C51118',
+          roleHint: 'main',
+          pins: [
+            { number: '1', name: 'VIN', side: 'left', electricalType: 'power_in' },
+            { number: '3', name: 'EN', side: 'left', electricalType: 'input' },
+            { number: '5', name: 'VOUT', side: 'right', electricalType: 'power_out' },
+            { number: '2', name: 'GND', side: 'bottom', electricalType: 'gnd' },
+          ],
+        },
+        {
+          ref: 'C1',
+          kind: 'capacitor',
+          value: '10uF',
+          lcsc: 'C15850',
+          roleHint: 'decoupling',
+          pins: [
+            { number: '1', name: '1', side: 'top', electricalType: 'passive' },
+            { number: '2', name: '2', side: 'bottom', electricalType: 'passive' },
+          ],
+        },
+        {
+          ref: 'C2',
+          kind: 'capacitor',
+          value: '100nF',
+          lcsc: 'C14663',
+          roleHint: 'decoupling',
+          pins: [
+            { number: '1', name: '1', side: 'top', electricalType: 'passive' },
+            { number: '2', name: '2', side: 'bottom', electricalType: 'passive' },
+          ],
+        },
+      ],
+    },
+  ],
+  nets: [
+    {
+      name: '+5V',
+      kind: 'power',
+      connections: [
+        { ref: 'U1', pin: 'VIN' },
+        { ref: 'U1', pin: 'EN' },
+        { ref: 'C1', pin: '1' },
+      ],
+    },
+    {
+      name: '+3V3',
+      kind: 'power',
+      connections: [
+        { ref: 'U1', pin: 'VOUT' },
+        { ref: 'C2', pin: '1' },
+      ],
+    },
+    {
+      name: 'GND',
+      kind: 'gnd',
+      connections: [
+        { ref: 'U1', pin: 'GND' },
+        { ref: 'C1', pin: '2' },
+        { ref: 'C2', pin: '2' },
+      ],
+    },
+  ],
+};
+
+export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): void {
+  // 1. ee_doctor
+  server.registerTool(
+    'ee_doctor',
+    {
+      description:
+        'Check EasyEDA Pro WebSocket bridge connection status, active project, document type, and setup instructions.',
+      inputSchema: {},
+    },
+    async () => {
+      const status = bridge.getStatus();
+      return jsonResult({
+        ...status,
+        hint: status.connected
+          ? 'Bridge is connected and ready.'
+          : `Waiting for EasyEDA Pro extension on ws://${status.host}:${status.port}. Open EasyEDA Pro -> Extensions -> MCP Bridge.`,
+      });
+    },
+  );
+
+  // 2. ee_validate_blueprint
+  server.registerTool(
+    'ee_validate_blueprint',
+    {
+      description:
+        'Validate a SchematicBlueprint JSON object against the schema (blocks, components, pins, nets) without requiring EasyEDA.',
+      inputSchema: {
+        blueprint: SchematicBlueprintSchema,
+      },
+    },
+    async ({ blueprint }) => {
+      try {
+        const bp = parseBlueprint(blueprint);
+        const componentCount = bp.blocks.reduce((sum, b) => sum + b.components.length, 0);
+        return jsonResult({
+          valid: true,
+          title: bp.title,
+          blockCount: bp.blocks.length,
+          componentCount,
+          netCount: bp.nets.length,
+        });
+      } catch (err) {
+        return formatErrorResult(err);
+      }
+    },
+  );
+
+  // 3. ee_verify_schematic
+  server.registerTool(
+    'ee_verify_schematic',
+    {
+      description:
+        'Run Electrical Engineering verification (ERC rules, USB-C 5.1k CC, I2C pull-ups, IC decoupling, LED resistor, and layout lint) on a SchematicBlueprint.',
+      inputSchema: {
+        blueprint: SchematicBlueprintSchema,
+        includeLayoutLint: z.boolean().optional(),
+      },
+    },
+    async ({ blueprint, includeLayoutLint }) => {
+      try {
+        const report = verifySchematic(blueprint, { includeLayoutLint });
+        return jsonResult({
+          ...report,
+          formatted: formatVerificationReport(report),
+        });
+      } catch (err) {
+        return formatErrorResult(err);
+      }
+    },
+  );
+
+  // 4. ee_layout_schematic
+  server.registerTool(
+    'ee_layout_schematic',
+    {
+      description:
+        'Compute deterministic 100-mil grid EE schematic layout (block frames, left-to-right signal flow, VCC-up/GND-down, orthogonal routing, net labels) from a SchematicBlueprint.',
+      inputSchema: {
+        blueprint: SchematicBlueprintSchema,
+        includeFullLayout: z.boolean().optional(),
+      },
+    },
+    async ({ blueprint, includeFullLayout }) => {
+      try {
+        const layout = layoutSchematic(blueprint);
+        return jsonResult(
+          includeFullLayout
+            ? layout
+            : {
+                title: layout.title,
+                sheet: layout.sheet,
+                metrics: layout.metrics,
+                blocks: layout.blocks,
+              },
+        );
+      } catch (err) {
+        return formatErrorResult(err);
+      }
+    },
+  );
+
+  // 5. ee_render_svg
+  server.registerTool(
+    'ee_render_svg',
+    {
+      description:
+        'Render an EasyEDA-style EE schematic SVG preview from a SchematicBlueprint, optionally saving it to disk.',
+      inputSchema: {
+        blueprint: SchematicBlueprintSchema,
+        outputPath: z.string().min(1).optional(),
+      },
+    },
+    async ({ blueprint, outputPath }) => {
+      try {
+        const layout = layoutSchematic(blueprint);
+        const svg = renderSchematicSvg(layout);
+        if (outputPath) {
+          const abs = resolve(outputPath);
+          mkdirSync(dirname(abs), { recursive: true });
+          writeFileSync(abs, svg, 'utf8');
+          return jsonResult({
+            saved: true,
+            outputPath: abs,
+            svgLength: svg.length,
+            metrics: layout.metrics,
+          });
+        }
+        return jsonResult({
+          saved: false,
+          svgLength: svg.length,
+          metrics: layout.metrics,
+          svg,
+        });
+      } catch (err) {
+        return formatErrorResult(err);
+      }
+    },
+  );
+
+  // 6. ee_get_example_blueprint
+  server.registerTool(
+    'ee_get_example_blueprint',
+    {
+      description:
+        'Return a minimal valid SchematicBlueprint example showing the exact JSON structure expected by ee_layout_schematic, ee_verify_schematic, and ee_apply_schematic.',
+      inputSchema: {},
+    },
+    async () => jsonResult(REFERENCE_BLUEPRINT),
+  );
+
+  // 7. ee_read_live_schematic
+  server.registerTool(
+    'ee_read_live_schematic',
+    {
+      description:
+        'Read a structured snapshot of the currently open schematic in EasyEDA Pro (components, pins, nets, active document).',
+      inputSchema: {},
+    },
+    async () => {
+      try {
+        const result = await bridge.request('schematic.read_snapshot');
+        return jsonResult(result);
+      } catch (err) {
+        return formatErrorResult(err);
+      }
+    },
+  );
+
+  // 8. ee_apply_schematic
+  server.registerTool(
+    'ee_apply_schematic',
+    {
+      description:
+        'Verify a SchematicBlueprint, compute its EE layout, and apply it to the live open EasyEDA Pro schematic. Requires confirmWrite=true and 0 verification errors.',
+      inputSchema: {
+        blueprint: SchematicBlueprintSchema,
+        confirmWrite: z.boolean(),
+      },
+    },
+    async ({ blueprint, confirmWrite }) => {
+      try {
+        if (!confirmWrite) {
+          return jsonResult(
+            {
+              applied: false,
+              reason: 'CONFIRM_WRITE_REQUIRED',
+              message: 'Set confirmWrite=true after reviewing the blueprint and verification report.',
+            },
+            true,
+          );
+        }
+
+        const layout = layoutSchematic(blueprint);
+        const report = verifySchematic(blueprint, { layout });
+        if (!report.summary.passed) {
+          return jsonResult(
+            {
+              applied: false,
+              reason: 'VERIFICATION_FAILED',
+              report,
+            },
+            true,
+          );
+        }
+
+        const remoteResult = await bridge.request('schematic.apply_layout', {
+          blueprint,
+          layout,
+        });
+        return jsonResult({
+          applied: true,
+          metrics: layout.metrics,
+          verification: report.summary,
+          remoteResult,
+        });
+      } catch (err) {
+        return formatErrorResult(err);
+      }
+    },
+  );
+
+  // 9. ee_search_library
+  server.registerTool(
+    'ee_search_library',
+    {
+      description:
+        'Search components/devices in the connected EasyEDA Pro / LCSC library.',
+      inputSchema: {
+        query: z.string().min(1),
+        limit: z.number().int().positive().max(50).optional(),
+      },
+    },
+    async ({ query, limit }) => {
+      try {
+        const result = await bridge.request('library.search', {
+          query,
+          limit: limit ?? 10,
+        });
+        return jsonResult(result);
+      } catch (err) {
+        return formatErrorResult(err);
+      }
+    },
+  );
+
+  // 10. ee_run_checks_and_export
+  server.registerTool(
+    'ee_run_checks_and_export',
+    {
+      description:
+        'Run native EasyEDA Pro ERC/DRC checks, save document, or export fabrication files (BOM, Gerber, Netlist, PDF). Save and export require confirmAction=true.',
+      inputSchema: {
+        action: z.enum(['erc', 'drc', 'save', 'export_fab']),
+        format: z.enum(['bom', 'gerber', 'netlist', 'pdf']).optional(),
+        confirmAction: z.boolean().optional(),
+      },
+    },
+    async ({ action, format, confirmAction }) => {
+      try {
+        if ((action === 'save' || action === 'export_fab') && !confirmAction) {
+          return jsonResult(
+            {
+              ok: false,
+              reason: 'CONFIRM_ACTION_REQUIRED',
+              message: `Action "${action}" requires confirmAction=true.`,
+            },
+            true,
+          );
+        }
+
+        const methodMap = {
+          erc: 'erc.run',
+          drc: 'drc.run',
+          save: 'document.save',
+          export_fab: 'export.fab',
+        } as const;
+
+        const result = await bridge.request(
+          methodMap[action],
+          action === 'export_fab' ? { format: format ?? 'gerber' } : undefined,
+        );
+        return jsonResult(result);
+      } catch (err) {
+        return formatErrorResult(err);
+      }
+    },
+  );
+}

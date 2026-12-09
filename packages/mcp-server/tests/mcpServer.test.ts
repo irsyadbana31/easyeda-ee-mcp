@@ -1,0 +1,185 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { WebSocket } from 'ws';
+import type { BridgeRequest, BridgeResponse } from '@easyeda-ee-mcp/shared';
+import { esp32S3SensorBoard } from '../../ee-layout/examples/esp32-s3-sensor-board.js';
+import { createMcpServer, EasyEdaBridgeServer } from '../src/index.js';
+
+function parseToolJson(result: unknown): Record<string, unknown> {
+  const res = result as { content: Array<{ type: string; text: string }>; isError?: boolean };
+  return JSON.parse(res.content[0].text) as Record<string, unknown>;
+}
+
+describe('MCP Server & WebSocket Bridge Integration', () => {
+  let bridge: EasyEdaBridgeServer;
+  let boundPort: number;
+  let client: Client;
+  let wsClient: WebSocket | null = null;
+
+  beforeEach(async () => {
+    bridge = new EasyEdaBridgeServer({ host: '127.0.0.1', port: 0, requestTimeoutMs: 5000 });
+    const bound = await bridge.start();
+    boundPort = bound.port;
+
+    const mcpServer = createMcpServer(bridge);
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    client = new Client({ name: 'test-client', version: '0.1.0' });
+
+    await Promise.all([
+      mcpServer.connect(serverTransport),
+      client.connect(clientTransport),
+    ]);
+  });
+
+  afterEach(async () => {
+    if (wsClient && wsClient.readyState === WebSocket.OPEN) {
+      wsClient.close();
+    }
+    wsClient = null;
+    await client.close();
+    await bridge.stop();
+  });
+
+  async function connectMockEasyEda(): Promise<WebSocket> {
+    const ws = new WebSocket(`ws://127.0.0.1:${boundPort}`);
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', () => resolve());
+      ws.once('error', (err) => reject(err));
+    });
+    ws.send(
+      JSON.stringify({
+        type: 'hello',
+        extensionVersion: '0.1.0',
+        easyedaVersion: '4.1.60',
+        projectName: 'ESP32-S3-Node',
+        documentType: 'schematic',
+        documentUuid: 'doc-123',
+      }),
+    );
+    // Allow bridge server message loop to process hello
+    await new Promise((r) => setTimeout(r, 30));
+    wsClient = ws;
+    return ws;
+  }
+
+  it('registers exactly 10 focused MCP tools', async () => {
+    const { tools } = await client.listTools();
+    const names = tools.map((t) => t.name).sort();
+    expect(names).toEqual([
+      'ee_apply_schematic',
+      'ee_doctor',
+      'ee_get_example_blueprint',
+      'ee_layout_schematic',
+      'ee_read_live_schematic',
+      'ee_render_svg',
+      'ee_run_checks_and_export',
+      'ee_search_library',
+      'ee_validate_blueprint',
+      'ee_verify_schematic',
+    ]);
+  });
+
+  it('reports disconnected then connected status via ee_doctor', async () => {
+    const res1 = await client.callTool({ name: 'ee_doctor', arguments: {} });
+    const data1 = parseToolJson(res1);
+    expect(data1.connected).toBe(false);
+
+    await connectMockEasyEda();
+
+    const res2 = await client.callTool({ name: 'ee_doctor', arguments: {} });
+    const data2 = parseToolJson(res2);
+    expect(data2.connected).toBe(true);
+    expect(data2.easyedaVersion).toBe('4.1.60');
+    expect(data2.projectName).toBe('ESP32-S3-Node');
+  });
+
+  it('verifies schematics and renders SVG offline', async () => {
+    const verifyRes = await client.callTool({
+      name: 'ee_verify_schematic',
+      arguments: { blueprint: esp32S3SensorBoard },
+    });
+    const verifyData = parseToolJson(verifyRes) as { summary: { passed: boolean; errorCount: number } };
+    expect(verifyData.summary.passed).toBe(true);
+    expect(verifyData.summary.errorCount).toBe(0);
+
+    const svgRes = await client.callTool({
+      name: 'ee_render_svg',
+      arguments: { blueprint: esp32S3SensorBoard },
+    });
+    const svgData = parseToolJson(svgRes) as { svg: string; metrics: { visualOverlaps: number } };
+    expect(svgData.metrics.visualOverlaps).toBe(0);
+    expect(svgData.svg.startsWith('<svg ')).toBe(true);
+  });
+
+  it('enforces confirmWrite and verification gates on ee_apply_schematic and forwards valid writes', async () => {
+    // Gate 1: confirmWrite=false
+    const res1 = await client.callTool({
+      name: 'ee_apply_schematic',
+      arguments: { blueprint: esp32S3SensorBoard, confirmWrite: false },
+    });
+    expect(res1.isError).toBe(true);
+    expect(parseToolJson(res1).reason).toBe('CONFIRM_WRITE_REQUIRED');
+
+    // Gate 2: verification fails (LED directly across 3V3 and GND)
+    const badBp = structuredClone(esp32S3SensorBoard);
+    const pwr = badBp.nets.find((n) => n.name === '+3V3')!;
+    const ledNet = badBp.nets.find((n) => n.name === 'PWR_LED_K')!;
+    ledNet.connections = ledNet.connections.filter((c) => c.ref !== 'LED1');
+    pwr.connections.push({ ref: 'LED1', pin: 'A' });
+
+    const res2 = await client.callTool({
+      name: 'ee_apply_schematic',
+      arguments: { blueprint: badBp, confirmWrite: true },
+    });
+    expect(res2.isError).toBe(true);
+    expect(parseToolJson(res2).reason).toBe('VERIFICATION_FAILED');
+
+    // Valid write over WS bridge
+    const ws = await connectMockEasyEda();
+    let receivedMethod = '';
+    ws.on('message', (raw) => {
+      const req = JSON.parse(raw.toString()) as BridgeRequest;
+      if (req.type === 'request') {
+        receivedMethod = req.method;
+        const resp: BridgeResponse = {
+          type: 'response',
+          id: req.id,
+          ok: true,
+          result: { placedComponents: 19, placedWires: 34 },
+        };
+        ws.send(JSON.stringify(resp));
+      }
+    });
+
+    const res3 = await client.callTool({
+      name: 'ee_apply_schematic',
+      arguments: { blueprint: esp32S3SensorBoard, confirmWrite: true },
+    });
+    expect(res3.isError).toBeFalsy();
+    const data3 = parseToolJson(res3);
+    expect(receivedMethod).toBe('schematic.apply_layout');
+    expect(data3.applied).toBe(true);
+  });
+
+  it('forwards ee_read_live_schematic over the WebSocket bridge', async () => {
+    const ws = await connectMockEasyEda();
+    ws.on('message', (raw) => {
+      const req = JSON.parse(raw.toString()) as BridgeRequest;
+      if (req.type === 'request' && req.method === 'schematic.read_snapshot') {
+        const resp: BridgeResponse = {
+          type: 'response',
+          id: req.id,
+          ok: true,
+          result: { title: 'Live Board', components: [{ ref: 'U1' }] },
+        };
+        ws.send(JSON.stringify(resp));
+      }
+    });
+
+    const res = await client.callTool({ name: 'ee_read_live_schematic', arguments: {} });
+    expect(res.isError).toBeFalsy();
+    const data = parseToolJson(res);
+    expect(data.title).toBe('Live Board');
+  });
+});
