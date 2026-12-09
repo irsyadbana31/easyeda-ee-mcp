@@ -1,5 +1,8 @@
 import type {
+  BlockFrame,
+  NetLabel,
   PlacedComponent,
+  PowerSymbol,
   Rect,
   TextPlacement,
 } from '@easyeda-ee-mcp/shared';
@@ -13,6 +16,26 @@ export function rectsOverlap(a: Rect, b: Rect, padding: number = 0): boolean {
   );
 }
 
+export function powerSymbolBBox(ps: PowerSymbol): Rect {
+  if (ps.kind === 'vcc') {
+    const w = Math.max(32, Math.round(ps.net.length * 6.5) + 8);
+    return { x: ps.x - w / 2, y: ps.y - 24, width: w, height: 24 };
+  }
+  return { x: ps.x - 14, y: ps.y, width: 28, height: 28 };
+}
+
+export function netLabelBBox(nl: NetLabel): Rect {
+  const w = Math.max(50, Math.round(nl.net.length * 6.5) + 12);
+  if (nl.direction === 'right') {
+    return { x: nl.x + 2, y: nl.y - 15, width: w, height: 18 };
+  }
+  return { x: nl.x - 2 - w, y: nl.y - 15, width: w, height: 18 };
+}
+
+export function blockHeaderBBox(b: BlockFrame): Rect {
+  return { x: b.rect.x, y: b.rect.y, width: b.rect.width, height: 38 };
+}
+
 function makeTextPlacement(
   text: string,
   x: number,
@@ -24,7 +47,6 @@ function makeTextPlacement(
   let boxX = x;
   if (anchor === 'middle') boxX = x - width / 2;
   else if (anchor === 'end') boxX = x - width;
-  // SVG text baseline y -> top of bbox is y - 10
   return {
     text,
     x,
@@ -34,24 +56,26 @@ function makeTextPlacement(
   };
 }
 
-function hasCollision(
-  candidate: Rect,
-  placedLabels: Rect[],
-  bodies: Rect[],
-): boolean {
-  for (const b of bodies) {
-    if (rectsOverlap(candidate, b, 2)) return true;
-  }
-  for (const l of placedLabels) {
-    if (rectsOverlap(candidate, l, 2)) return true;
+function hasCollision(candidate: Rect, obstacles: Rect[]): boolean {
+  for (const obs of obstacles) {
+    if (rectsOverlap(candidate, obs, 2)) return true;
   }
   return false;
 }
 
-export function placeLabels(components: PlacedComponent[]): {
-  labelCollisions: number;
-} {
+export function placeLabels(
+  components: PlacedComponent[],
+  powerSymbols: PowerSymbol[],
+  netLabels: NetLabel[],
+  blocks: BlockFrame[],
+): { labelCollisions: number } {
   const bodies = components.map((c) => c.body);
+  const staticObstacles: Rect[] = [
+    ...bodies,
+    ...powerSymbols.map(powerSymbolBBox),
+    ...netLabels.map(netLabelBBox),
+    ...blocks.map(blockHeaderBBox),
+  ];
   const placedLabelRects: Rect[] = [];
 
   for (const comp of components) {
@@ -60,28 +84,33 @@ export function placeLabels(components: PlacedComponent[]): {
     let valCandidates: Array<{ x: number; y: number; anchor: 'start' | 'middle' | 'end' }>;
 
     if (comp.kind === 'ic' || comp.kind === 'connector' || comp.pins.length > 2) {
-      const cx = body.x + body.width / 2;
+      // EasyEDA Pro style: ref at top-left, value at bottom-left (away from centered VCC/GND)
       refCandidates = [
-        { x: cx, y: body.y - 20, anchor: 'middle' },
+        { x: body.x, y: body.y - 6, anchor: 'start' },
+        { x: body.x + body.width, y: body.y - 6, anchor: 'end' },
         { x: body.x, y: body.y - 20, anchor: 'start' },
-        { x: cx, y: body.y + body.height + 16, anchor: 'middle' },
+        { x: body.x - 8, y: body.y + 12, anchor: 'end' },
       ];
       valCandidates = [
-        { x: cx, y: body.y - 6, anchor: 'middle' },
-        { x: body.x, y: body.y - 6, anchor: 'start' },
-        { x: cx, y: body.y + body.height + 30, anchor: 'middle' },
+        { x: body.x, y: body.y + body.height + 14, anchor: 'start' },
+        { x: body.x + body.width, y: body.y + body.height + 14, anchor: 'end' },
+        { x: body.x, y: body.y + body.height + 28, anchor: 'start' },
+        { x: body.x + body.width / 2, y: body.y + body.height + 14, anchor: 'middle' },
       ];
     } else if (orientation === 'vertical') {
       const rx = body.x + body.width + 6;
+      const lx = body.x - 6;
       refCandidates = [
         { x: rx, y: body.y + 14, anchor: 'start' },
-        { x: body.x - 6, y: body.y + 14, anchor: 'end' },
+        { x: lx, y: body.y + 14, anchor: 'end' },
         { x: rx, y: body.y - 4, anchor: 'start' },
+        { x: lx, y: body.y - 4, anchor: 'end' },
       ];
       valCandidates = [
         { x: rx, y: body.y + 28, anchor: 'start' },
-        { x: body.x - 6, y: body.y + 28, anchor: 'end' },
+        { x: lx, y: body.y + 28, anchor: 'end' },
         { x: rx, y: body.y + body.height + 12, anchor: 'start' },
+        { x: lx, y: body.y + body.height + 12, anchor: 'end' },
       ];
     } else {
       const cx = body.x + body.width / 2;
@@ -97,22 +126,27 @@ export function placeLabels(components: PlacedComponent[]): {
       ];
     }
 
+    const allObstacles = () => [...staticObstacles, ...placedLabelRects];
+
     const pick = (
       text: string,
       candidates: Array<{ x: number; y: number; anchor: 'start' | 'middle' | 'end' }>,
     ): TextPlacement => {
+      const obs = allObstacles();
       for (const cand of candidates) {
         const tp = makeTextPlacement(text, cand.x, cand.y, cand.anchor);
-        if (!hasCollision(tp.bbox, placedLabelRects, bodies)) {
+        if (!hasCollision(tp.bbox, obs)) {
           return tp;
         }
       }
-      // Fallback: nudge downward by 14px increments until clear
+      // Systematic radial search around component body
       const base = candidates[0];
-      for (let step = 1; step <= 8; step++) {
-        const tp = makeTextPlacement(text, base.x, base.y + step * 14, base.anchor);
-        if (!hasCollision(tp.bbox, placedLabelRects, bodies)) {
-          return tp;
+      for (const dy of [14, -14, 28, -28, 42, -42]) {
+        for (const dx of [0, 30, -30, 60, -60]) {
+          const tp = makeTextPlacement(text, base.x + dx, base.y + dy, base.anchor);
+          if (!hasCollision(tp.bbox, obs)) {
+            return tp;
+          }
         }
       }
       return makeTextPlacement(text, base.x, base.y, base.anchor);
@@ -125,11 +159,10 @@ export function placeLabels(components: PlacedComponent[]): {
     placedLabelRects.push(comp.valueLabel.bbox);
   }
 
-  // Count any remaining collisions
   let labelCollisions = 0;
   for (let i = 0; i < placedLabelRects.length; i++) {
-    for (const b of bodies) {
-      if (rectsOverlap(placedLabelRects[i], b, 0)) labelCollisions++;
+    for (const obs of staticObstacles) {
+      if (rectsOverlap(placedLabelRects[i], obs, 0)) labelCollisions++;
     }
     for (let j = i + 1; j < placedLabelRects.length; j++) {
       if (rectsOverlap(placedLabelRects[i], placedLabelRects[j], 0)) {
@@ -139,4 +172,38 @@ export function placeLabels(components: PlacedComponent[]): {
   }
 
   return { labelCollisions };
+}
+
+export function computeVisualOverlaps(
+  components: PlacedComponent[],
+  powerSymbols: PowerSymbol[],
+  netLabels: NetLabel[],
+  blocks: BlockFrame[],
+): number {
+  const items: Array<{ id: string; r: Rect }> = [];
+
+  for (const c of components) {
+    items.push({ id: c.ref, r: c.body });
+    items.push({ id: `${c.ref}.ref`, r: c.refLabel.bbox });
+    items.push({ id: `${c.ref}.val`, r: c.valueLabel.bbox });
+  }
+  for (const ps of powerSymbols) {
+    items.push({ id: `pwr:${ps.net}@${ps.x},${ps.y}`, r: powerSymbolBBox(ps) });
+  }
+  for (const nl of netLabels) {
+    items.push({ id: `lbl:${nl.net}@${nl.x},${nl.y}`, r: netLabelBBox(nl) });
+  }
+  for (const b of blocks) {
+    items.push({ id: `hdr:${b.id}`, r: blockHeaderBBox(b) });
+  }
+
+  let overlaps = 0;
+  for (let i = 0; i < items.length; i++) {
+    for (let j = i + 1; j < items.length; j++) {
+      if (rectsOverlap(items[i].r, items[j].r, 0)) {
+        overlaps++;
+      }
+    }
+  }
+  return overlaps;
 }

@@ -43,10 +43,7 @@ function segmentIntersectsRect(
   const rx2 = r.x + r.width + margin;
   const ry2 = r.y + r.height + margin;
 
-  if (maxX < rx1 || minX > rx2 || maxY < ry1 || minY > ry2) {
-    return false;
-  }
-  return true;
+  return !(maxX < rx1 || minX > rx2 || maxY < ry1 || minY > ry2);
 }
 
 function pathHitsAnyBody(
@@ -75,6 +72,52 @@ function addNonZeroSegment(
 ): void {
   if (x1 === x2 && y1 === y2) return;
   wires.push({ x1, y1, x2, y2, net, kind });
+}
+
+function emitNetLabelWithStub(
+  wires: WireSegment[],
+  netLabels: NetLabel[],
+  pin: PlacedPin,
+  net: NetDef,
+  grid: number,
+): void {
+  const stubLen = 5 * grid; // 50 units
+  const { x, y } = pin.tipPoint;
+
+  if (pin.side === 'left') {
+    const endX = snapToGrid(x - stubLen, grid);
+    addNonZeroSegment(wires, x, y, endX, y, net.name, net.kind);
+    netLabels.push({
+      x,
+      y,
+      net: net.name,
+      direction: 'left',
+      kind: net.kind,
+    });
+  } else if (pin.side === 'right') {
+    const endX = snapToGrid(x + stubLen, grid);
+    addNonZeroSegment(wires, x, y, endX, y, net.name, net.kind);
+    netLabels.push({
+      x,
+      y,
+      net: net.name,
+      direction: 'right',
+      kind: net.kind,
+    });
+  } else {
+    // top or bottom signal pin on vertical passive: step out 10 vertically then 50 right
+    const stepY = pin.side === 'top' ? snapToGrid(y - grid, grid) : snapToGrid(y + grid, grid);
+    const endX = snapToGrid(x + stubLen, grid);
+    addNonZeroSegment(wires, x, y, x, stepY, net.name, net.kind);
+    addNonZeroSegment(wires, x, stepY, endX, stepY, net.name, net.kind);
+    netLabels.push({
+      x,
+      y: stepY,
+      net: net.name,
+      direction: 'right',
+      kind: net.kind,
+    });
+  }
 }
 
 export function routeNets(
@@ -107,78 +150,87 @@ export function routeNets(
     if (resolved.length === 0) continue;
 
     if (net.kind === 'power') {
+      const placedForNet: PowerSymbol[] = [];
       for (const { pin } of resolved) {
         const { x, y } = pin.tipPoint;
-        if (pin.side === 'top') {
-          powerSymbols.push({
-            x,
-            y,
-            net: net.name,
-            kind: 'vcc',
-            orientation: 'up',
-          });
-        } else if (pin.side === 'left' || pin.side === 'right') {
-          const upY = snapToGrid(y - 2 * grid, grid);
-          addNonZeroSegment(wires, x, y, x, upY, net.name, 'power');
-          powerSymbols.push({
-            x,
-            y: upY,
-            net: net.name,
-            kind: 'vcc',
-            orientation: 'up',
-          });
-        } else {
-          // bottom pin wired to power: step out 2*grid then up 2*grid
-          const outX = snapToGrid(x + 2 * grid, grid);
-          const upY = snapToGrid(y - 2 * grid, grid);
-          addNonZeroSegment(wires, x, y, outX, y, net.name, 'power');
-          addNonZeroSegment(wires, outX, y, outX, upY, net.name, 'power');
-          powerSymbols.push({
-            x: outX,
-            y: upY,
-            net: net.name,
-            kind: 'vcc',
-            orientation: 'up',
-          });
+        let targetX = x;
+        let targetY = y;
+        if (pin.side === 'left' || pin.side === 'right') {
+          targetX =
+            pin.side === 'left'
+              ? snapToGrid(x - 2 * grid, grid)
+              : snapToGrid(x + 2 * grid, grid);
+          targetY = snapToGrid(y - 2 * grid, grid);
+        } else if (pin.side === 'bottom') {
+          targetX = snapToGrid(x + 2 * grid, grid);
+          targetY = snapToGrid(y - 2 * grid, grid);
         }
+
+        const nearby = placedForNet.find(
+          (ps) => Math.abs(ps.x - targetX) <= 2 * grid && Math.abs(ps.y - targetY) <= 4 * grid,
+        );
+        if (nearby) {
+          addNonZeroSegment(wires, x, y, nearby.x, y, net.name, 'power');
+          addNonZeroSegment(wires, nearby.x, y, nearby.x, nearby.y, net.name, 'power');
+          continue;
+        }
+
+        if (targetX !== x || targetY !== y) {
+          addNonZeroSegment(wires, x, y, targetX, y, net.name, 'power');
+          addNonZeroSegment(wires, targetX, y, targetX, targetY, net.name, 'power');
+        }
+        const sym: PowerSymbol = {
+          x: targetX,
+          y: targetY,
+          net: net.name,
+          kind: 'vcc',
+          orientation: 'up',
+        };
+        powerSymbols.push(sym);
+        placedForNet.push(sym);
       }
       continue;
     }
 
     if (net.kind === 'gnd') {
+      const placedForNet: PowerSymbol[] = [];
       for (const { pin } of resolved) {
         const { x, y } = pin.tipPoint;
-        if (pin.side === 'bottom') {
-          powerSymbols.push({
-            x,
-            y,
-            net: net.name,
-            kind: 'gnd',
-            orientation: 'down',
-          });
-        } else if (pin.side === 'left' || pin.side === 'right') {
-          const downY = snapToGrid(y + 2 * grid, grid);
-          addNonZeroSegment(wires, x, y, x, downY, net.name, 'gnd');
-          powerSymbols.push({
-            x,
-            y: downY,
-            net: net.name,
-            kind: 'gnd',
-            orientation: 'down',
-          });
-        } else {
-          const outX = snapToGrid(x + 2 * grid, grid);
-          const downY = snapToGrid(y + 2 * grid, grid);
-          addNonZeroSegment(wires, x, y, outX, y, net.name, 'gnd');
-          addNonZeroSegment(wires, outX, y, outX, downY, net.name, 'gnd');
-          powerSymbols.push({
-            x: outX,
-            y: downY,
-            net: net.name,
-            kind: 'gnd',
-            orientation: 'down',
-          });
+        let targetX = x;
+        let targetY = y;
+        if (pin.side === 'left' || pin.side === 'right') {
+          targetX =
+            pin.side === 'left'
+              ? snapToGrid(x - 2 * grid, grid)
+              : snapToGrid(x + 2 * grid, grid);
+          targetY = snapToGrid(y + 2 * grid, grid);
+        } else if (pin.side === 'top') {
+          targetX = snapToGrid(x + 2 * grid, grid);
+          targetY = snapToGrid(y + 2 * grid, grid);
         }
+
+        const nearby = placedForNet.find(
+          (ps) => Math.abs(ps.x - targetX) <= 2 * grid && Math.abs(ps.y - targetY) <= 4 * grid,
+        );
+        if (nearby) {
+          addNonZeroSegment(wires, x, y, nearby.x, y, net.name, 'gnd');
+          addNonZeroSegment(wires, nearby.x, y, nearby.x, nearby.y, net.name, 'gnd');
+          continue;
+        }
+
+        if (targetX !== x || targetY !== y) {
+          addNonZeroSegment(wires, x, y, targetX, y, net.name, 'gnd');
+          addNonZeroSegment(wires, targetX, y, targetX, targetY, net.name, 'gnd');
+        }
+        const sym: PowerSymbol = {
+          x: targetX,
+          y: targetY,
+          net: net.name,
+          kind: 'gnd',
+          orientation: 'down',
+        };
+        powerSymbols.push(sym);
+        placedForNet.push(sym);
       }
       continue;
     }
@@ -186,16 +238,9 @@ export function routeNets(
     // Signal or Bus net
     const blocksTouched = new Set(resolved.map((r) => r.comp.blockId));
 
-    // Inter-block nets or high-fanout nets (>3 pins) use Net Labels (zero spaghetti)
     if (blocksTouched.size > 1 || resolved.length > 3 || resolved.length === 1) {
       for (const { pin } of resolved) {
-        netLabels.push({
-          x: pin.tipPoint.x,
-          y: pin.tipPoint.y,
-          net: net.name,
-          direction: pin.side === 'left' ? 'left' : 'right',
-          kind: net.kind,
-        });
+        emitNetLabelWithStub(wires, netLabels, pin, net, grid);
       }
       continue;
     }
@@ -220,7 +265,6 @@ export function routeNets(
         }
       }
 
-      // Try Z-route via midpoint X
       const midX = snapToGrid((p1.x + p2.x) / 2, grid);
       const zSegs = [
         { x1: p1.x, y1: p1.y, x2: midX, y2: p1.y },
@@ -232,7 +276,6 @@ export function routeNets(
         continue;
       }
 
-      // Try L-route via (p1.x, p2.y)
       const lSegs1 = [
         { x1: p1.x, y1: p1.y, x2: p1.x, y2: p2.y },
         { x1: p1.x, y1: p2.y, x2: p2.x, y2: p2.y },
@@ -242,7 +285,6 @@ export function routeNets(
         continue;
       }
 
-      // Try L-route via (p2.x, p1.y)
       const lSegs2 = [
         { x1: p1.x, y1: p1.y, x2: p2.x, y2: p1.y },
         { x1: p2.x, y1: p1.y, x2: p2.x, y2: p2.y },
@@ -265,15 +307,8 @@ export function routeNets(
         junctions.push({ x: midPt.x, y: midPt.y, net: net.name });
       }
     } else {
-      // Fallback cleanly to local net labels if path would cross a component body
       for (const { pin } of resolved) {
-        netLabels.push({
-          x: pin.tipPoint.x,
-          y: pin.tipPoint.y,
-          net: net.name,
-          direction: pin.side === 'left' ? 'left' : 'right',
-          kind: net.kind,
-        });
+        emitNetLabelWithStub(wires, netLabels, pin, net, grid);
       }
     }
   }

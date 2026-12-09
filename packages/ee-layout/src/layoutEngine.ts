@@ -6,7 +6,7 @@ import {
   type SchematicBlueprint,
 } from '@easyeda-ee-mcp/shared';
 import { placeBlocks } from './blockPlacer.js';
-import { placeLabels, rectsOverlap } from './labelPlacer.js';
+import { computeVisualOverlaps, placeLabels, rectsOverlap } from './labelPlacer.js';
 import { routeNets } from './router.js';
 import { buildNetLookup } from './symbolGeometry.js';
 
@@ -27,7 +27,8 @@ export function layoutSchematic(input: SchematicBlueprint): LayoutResult {
     netLabels,
     interBlockSpaghettiWires,
   } = routeNets(bp, components);
-  const { labelCollisions } = placeLabels(components);
+  const { labelCollisions } = placeLabels(components, powerSymbols, netLabels, blocks);
+  const visualOverlaps = computeVisualOverlaps(components, powerSymbols, netLabels, blocks);
 
   let componentOverlaps = 0;
   for (let i = 0; i < components.length; i++) {
@@ -76,6 +77,7 @@ export function layoutSchematic(input: SchematicBlueprint): LayoutResult {
     netLabelCount: netLabels.length,
     componentOverlaps,
     labelCollisions,
+    visualOverlaps,
     interBlockSpaghettiWires,
   };
 

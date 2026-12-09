@@ -41,6 +41,19 @@ interface DraftBlock {
   items: DraftPlacedComp[];
 }
 
+function getCompSignalNets(comp: ComponentDef, netLookup: NetLookup): Set<string> {
+  const nets = new Set<string>();
+  for (const pin of comp.pins) {
+    const net =
+      netLookup.get(`${comp.ref}::${pin.number}`) ??
+      netLookup.get(`${comp.ref}::${pin.name}`);
+    if (net && net.kind !== 'power' && net.kind !== 'gnd') {
+      nets.add(net.name);
+    }
+  }
+  return nets;
+}
+
 function classifyPassive(
   comp: ComponentDef,
   mainComps: ComponentDef[],
@@ -48,7 +61,7 @@ function classifyPassive(
 ): 'left' | 'right' | 'rail' {
   if (comp.roleHint === 'decoupling') return 'rail';
 
-  const compNets = new Set<string>();
+  const compNets = getCompSignalNets(comp, netLookup);
   let touchesPower = false;
   let touchesGnd = false;
 
@@ -59,15 +72,12 @@ function classifyPassive(
     if (!net) continue;
     if (net.kind === 'power') touchesPower = true;
     else if (net.kind === 'gnd') touchesGnd = true;
-    else compNets.add(net.name);
   }
 
-  // Pure power-to-ground decoupling/bulk capacitor
   if (touchesPower && touchesGnd && compNets.size === 0) {
     return 'rail';
   }
 
-  // Check if it shares a signal net with left or right pins of any main component
   let onLeft = false;
   let onRight = false;
   for (const main of mainComps) {
@@ -118,13 +128,13 @@ function layoutBlockInternal(
   }
 
   const items: DraftPlacedComp[] = [];
-  const PAD_X = 90; // room for stubs + net labels inside frame
-  const HEADER_H = 40;
-  const TOP_PAD = 60; // room for IC ref/value labels + top stubs
-  const COMP_GAP_X = 90;
-  const COMP_GAP_Y = 70;
+  const PAD_X = 110;
+  const HEADER_H = 44;
+  const TOP_PAD = 60;
+  const COMP_GAP_X = 150;
+  const MAIN_GAP_Y = 120;
+  const PASSIVE_GAP_Y = 90;
 
-  // 1. Measure column widths inside the block: [leftPassives] | [mains] | [rightPassives]
   const leftColW =
     leftPassives.length > 0
       ? Math.max(...leftPassives.map((c) => geoms.get(c.ref)!.body.width))
@@ -132,10 +142,6 @@ function layoutBlockInternal(
   const mainColW =
     mains.length > 0
       ? Math.max(...mains.map((c) => geoms.get(c.ref)!.body.width))
-      : 0;
-  const rightColW =
-    rightPassives.length > 0
-      ? Math.max(...rightPassives.map((c) => geoms.get(c.ref)!.body.width))
       : 0;
 
   let curX = PAD_X;
@@ -147,47 +153,75 @@ function layoutBlockInternal(
 
   const startY = HEADER_H + TOP_PAD;
 
-  // Place left passives vertically
   let leftY = startY;
   for (const c of leftPassives) {
     const geom = geoms.get(c.ref)!;
     items.push({ comp: c, geom, x: snapToGrid(leftX, grid), y: snapToGrid(leftY, grid) });
-    leftY += geom.body.height + COMP_GAP_Y;
+    leftY += geom.body.height + PASSIVE_GAP_Y;
   }
 
-  // Place main components vertically
   let mainY = startY;
   for (const c of mains) {
     const geom = geoms.get(c.ref)!;
     items.push({ comp: c, geom, x: snapToGrid(mainX, grid), y: snapToGrid(mainY, grid) });
-    mainY += geom.body.height + COMP_GAP_Y;
+    mainY += geom.body.height + MAIN_GAP_Y;
   }
 
-  // Place right passives vertically
+  // Group indicator pairs (e.g. R3 + LED1) so resistor stacks directly above LED
+  const placedRight = new Set<string>();
   let rightY = startY;
-  for (const c of rightPassives) {
+  for (let i = 0; i < rightPassives.length; i++) {
+    const c = rightPassives[i];
+    if (placedRight.has(c.ref)) continue;
     const geom = geoms.get(c.ref)!;
+
+    if (c.roleHint === 'indicator') {
+      const cNets = getCompSignalNets(c, netLookup);
+      const partner = rightPassives.find(
+        (other) =>
+          other.ref !== c.ref &&
+          !placedRight.has(other.ref) &&
+          other.roleHint === 'indicator' &&
+          [...getCompSignalNets(other, netLookup)].some((n) => cNets.has(n)),
+      );
+      if (partner) {
+        const resistor = c.kind === 'resistor' ? c : partner;
+        const led = c.kind === 'resistor' ? partner : c;
+        const rGeom = geoms.get(resistor.ref)!;
+        const lGeom = geoms.get(led.ref)!;
+        const rx = snapToGrid(rightX, grid);
+        const ry = snapToGrid(rightY, grid);
+        const ly = snapToGrid(ry + rGeom.body.height + 40, grid);
+        items.push({ comp: resistor, geom: rGeom, x: rx, y: ry });
+        items.push({ comp: led, geom: lGeom, x: rx, y: ly });
+        placedRight.add(resistor.ref);
+        placedRight.add(led.ref);
+        rightY = ly + lGeom.body.height + PASSIVE_GAP_Y;
+        continue;
+      }
+    }
+
     items.push({ comp: c, geom, x: snapToGrid(rightX, grid), y: snapToGrid(rightY, grid) });
-    rightY += geom.body.height + COMP_GAP_Y;
+    placedRight.add(c.ref);
+    rightY += geom.body.height + PASSIVE_GAP_Y;
   }
 
-  // Place rail passives (decoupling caps, etc.) in a clean horizontal row below
+  // Place rail passives (decoupling caps) in a clean horizontal row below
   const maxBodyBottom = Math.max(startY, leftY, mainY, rightY);
-  let railY = snapToGrid(maxBodyBottom + 20, grid);
+  const railY = snapToGrid(maxBodyBottom + 20, grid);
   let railX = PAD_X;
-  const RAIL_STEP_X = 90;
+  const RAIL_STEP_X = 100;
   for (const c of railPassives) {
     const geom = geoms.get(c.ref)!;
     items.push({ comp: c, geom, x: snapToGrid(railX, grid), y: railY });
     railX += geom.body.width + RAIL_STEP_X;
   }
 
-  // Compute tight bounding box around placed components + room for stubs/labels
-  let maxX = PAD_X + 120;
+  let maxX = PAD_X + 140;
   let maxY = startY + 80;
   for (const it of items) {
     maxX = Math.max(maxX, it.x + it.geom.body.width + PAD_X);
-    maxY = Math.max(maxY, it.y + it.geom.body.height + 70);
+    maxY = Math.max(maxY, it.y + it.geom.body.height + 80);
   }
 
   return {
@@ -212,7 +246,6 @@ export function placeBlocks(
   const grid = bp.gridUnit ?? GRID_UNIT;
   const drafts = bp.blocks.map((b) => layoutBlockInternal(b, netLookup, grid));
 
-  // Group blocks by column
   const byCol = new Map<number, DraftBlock[]>();
   for (const d of drafts) {
     const list = byCol.get(d.column) ?? [];
@@ -224,15 +257,15 @@ export function placeBlocks(
 
   const MARGIN_X = 60;
   const MARGIN_Y = 60;
-  const COL_GAP = 70;
+  const COL_GAP = 60;
   const ROW_GAP = 50;
 
   const blocks: BlockFrame[] = [];
   const components: PlacedComponent[] = [];
 
   let cursorX = MARGIN_X;
-  let maxSheetX = 1180;
-  let maxSheetY = 820;
+  let maxSheetX = 1360;
+  let maxSheetY = 920;
 
   for (const colIdx of sortedCols) {
     const colBlocks = byCol.get(colIdx)!;
@@ -271,7 +304,6 @@ export function placeBlocks(
           tipPoint: { x: bx + p.tipPoint.x, y: by + p.tipPoint.y },
         }));
 
-        // Placeholder text placements; finalized by labelPlacer
         const emptyText = (text: string) => ({
           text,
           x: bx,
@@ -296,7 +328,7 @@ export function placeBlocks(
       }
 
       cursorY += rect.height + ROW_GAP;
-      maxSheetY = Math.max(maxSheetY, cursorY + 40);
+      maxSheetY = Math.max(maxSheetY, cursorY + 120);
     }
 
     cursorX += colWidth + COL_GAP;

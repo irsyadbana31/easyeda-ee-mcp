@@ -100,6 +100,7 @@ export interface LayoutMetrics {
   netLabelCount: number;
   componentOverlaps: number;
   labelCollisions: number;
+  visualOverlaps: number;
   interBlockSpaghettiWires: number;
 }
 

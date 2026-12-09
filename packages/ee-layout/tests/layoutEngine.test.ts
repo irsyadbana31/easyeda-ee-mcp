@@ -9,6 +9,7 @@ describe('EE Schematic Layout Engine & SVG Renderer', () => {
     expect(layout.metrics.allGridSnapped).toBe(true);
     expect(layout.metrics.componentOverlaps).toBe(0);
     expect(layout.metrics.labelCollisions).toBe(0);
+    expect(layout.metrics.visualOverlaps).toBe(0);
     expect(layout.metrics.interBlockSpaghettiWires).toBe(0);
     expect(layout.metrics.blockCount).toBe(4);
     expect(layout.metrics.componentCount).toBe(19);
