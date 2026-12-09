@@ -1,0 +1,117 @@
+export interface EdaPinInfo {
+  primitiveId: string;
+  pinNumber: string;
+  pinName: string;
+  x: number;
+  y: number;
+}
+
+export interface EdaComponentInfo {
+  primitiveId: string;
+  designator?: string;
+  name?: string;
+  x?: number;
+  y?: number;
+  rotation?: number;
+}
+
+export interface EdaDeviceSearchItem {
+  uuid: string;
+  libraryUuid: string;
+  name: string;
+  supplierId?: string;
+  description?: string;
+}
+
+export interface EdaDocumentInfo {
+  documentType?: number;
+  uuid?: string;
+  projectName?: string;
+}
+
+export interface EdaRuntime {
+  sys_Environment?: {
+    getEditorCurrentVersion?(): string | Promise<string>;
+  };
+  sys_Message?: {
+    showToastMessage?(msg: string, type?: string): void;
+  };
+  sys_WebSocket?: {
+    register?(
+      id: string,
+      url: string,
+      onMessage: (ev: { data: string }) => void,
+      onConnected?: () => void,
+    ): void;
+    send?(id: string, data: string): void;
+    close?(id: string): void;
+  };
+  dmt_SelectControl?: {
+    getCurrentDocumentInfo?(): Promise<EdaDocumentInfo | null>;
+  };
+  dmt_Schematic?: {
+    save?(): Promise<boolean>;
+  };
+  dmt_Pcb?: {
+    save?(): Promise<boolean>;
+  };
+  lib_Device?: {
+    search?(
+      key: string,
+      libraryUuid?: string,
+      classification?: unknown,
+      symbolType?: unknown,
+      itemsOfPage?: number,
+    ): Promise<EdaDeviceSearchItem[]>;
+  };
+  sch_PrimitiveComponent?: {
+    getAll?(): Promise<EdaComponentInfo[]>;
+    getAllPinsByPrimitiveId?(id: string): Promise<EdaPinInfo[]>;
+    create?(
+      device: { libraryUuid: string; uuid: string },
+      x: number,
+      y: number,
+      subPartName?: string,
+      rotation?: number,
+    ): Promise<EdaComponentInfo | null>;
+    modify?(
+      id: string,
+      prop: { designator?: string; name?: string },
+    ): Promise<unknown>;
+  };
+  sch_PrimitiveWire?: {
+    getAll?(): Promise<unknown[]>;
+    create?(line: number[], net?: string): Promise<unknown>;
+  };
+  sch_PrimitiveNetFlag?: {
+    create?(
+      identification: 'Power' | 'Ground',
+      net: string,
+      x: number,
+      y: number,
+      rotation?: number,
+    ): Promise<unknown>;
+  };
+  sch_PrimitiveText?: {
+    create?(
+      x: number,
+      y: number,
+      content: string,
+      rotation?: number,
+    ): Promise<unknown>;
+  };
+  sch_Drc?: {
+    check?(strict?: boolean, userInterface?: boolean): Promise<unknown>;
+  };
+  pcb_Drc?: {
+    check?(strict?: boolean, userInterface?: boolean): Promise<unknown>;
+  };
+  sch_ManufactureData?: {
+    getBomFile?(): Promise<unknown>;
+    getNetlistFile?(): Promise<unknown>;
+    getPdfFile?(): Promise<unknown>;
+  };
+  pcb_ManufactureData?: {
+    getGerberFile?(): Promise<unknown>;
+  };
+}

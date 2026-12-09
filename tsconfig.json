@@ -4,6 +4,7 @@
     { "path": "packages/shared" },
     { "path": "packages/ee-layout" },
     { "path": "packages/ee-verifier" },
-    { "path": "packages/mcp-server" }
+    { "path": "packages/mcp-server" },
+    { "path": "packages/extension" }
   ]
 }
