@@ -1,11 +1,15 @@
-import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, join, relative, resolve } from 'node:path';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { deflateRawSync } from 'node:zlib';
+import ts from 'typescript';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const extRoot = resolve(here, '..');
+const repoRoot = resolve(extRoot, '../..');
 const distDir = resolve(extRoot, 'dist');
+const bundleDir = resolve(distDir, 'bundle');
+const bundleFile = resolve(bundleDir, 'index.js');
 const outFile = resolve(distDir, 'easyeda-ee-mcp-bridge.eext');
 
 // Standard CRC-32 table
@@ -26,21 +30,62 @@ function crc32(buf) {
   return (c ^ 0xffffffff) >>> 0;
 }
 
-function collectFiles(dir, baseDir) {
-  const out = [];
-  for (const name of readdirSync(dir)) {
-    const full = join(dir, name);
-    const st = statSync(full);
-    if (st.isDirectory()) {
-      out.push(...collectFiles(full, baseDir));
-    } else if (!name.endsWith('.eext')) {
-      out.push({
-        zipPath: relative(baseDir, full).replace(/\\/g, '/'),
-        data: readFileSync(full),
-      });
+function transpileCjs(filePath) {
+  const source = readFileSync(filePath, 'utf8');
+  const res = ts.transpileModule(source, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.CommonJS,
+      esModuleInterop: true,
+      strict: true,
+    },
+  });
+  return res.outputText;
+}
+
+function buildStandaloneCjsBundle() {
+  const sharedCode = transpileCjs(
+    resolve(repoRoot, 'packages/shared/src/bridgeProtocol.ts'),
+  );
+  const handlersCode = transpileCjs(resolve(extRoot, 'src/handlers.ts'));
+  const clientCode = transpileCjs(resolve(extRoot, 'src/bridgeClient.ts'));
+  const indexCode = transpileCjs(resolve(extRoot, 'src/index.ts'));
+
+  return `// Standalone CJS bundle for EasyEDA Pro Desktop (.eext)
+(function (rootExports) {
+  var __mods = {
+    "@easyeda-ee-mcp/shared": function (require, module, exports) {
+${sharedCode}
+    },
+    "./edaTypes.js": function (require, module, exports) {
+      // Type-only module
+    },
+    "./handlers.js": function (require, module, exports) {
+${handlersCode}
+    },
+    "./bridgeClient.js": function (require, module, exports) {
+${clientCode}
+    },
+    "./index.js": function (require, module, exports) {
+${indexCode}
     }
+  };
+  var __cache = {};
+  function __req(id) {
+    if (__cache[id]) return __cache[id].exports;
+    var fn = __mods[id];
+    if (!fn) {
+      throw new Error("Cannot find bundled module: " + id);
+    }
+    var m = { exports: {} };
+    __cache[id] = m;
+    fn(__req, m, m.exports);
+    return m.exports;
   }
-  return out;
+  var entry = __req("./index.js");
+  Object.assign(rootExports, entry);
+})(typeof module !== "undefined" && module.exports ? module.exports : (this.easyedaEeMcpBridge = {}));
+`;
 }
 
 function buildZip(entries) {
@@ -57,7 +102,7 @@ function buildZip(entries) {
     local.writeUInt32LE(0x04034b50, 0);
     local.writeUInt16LE(20, 4);
     local.writeUInt16LE(0, 6);
-    local.writeUInt16LE(8, 8); // deflate
+    local.writeUInt16LE(8, 8);
     local.writeUInt16LE(0, 10);
     local.writeUInt16LE(0, 12);
     local.writeUInt32LE(crc, 14);
@@ -105,15 +150,23 @@ function buildZip(entries) {
   return Buffer.concat([...localParts, centralBuf, eocd]);
 }
 
+mkdirSync(bundleDir, { recursive: true });
+const bundleCode = buildStandaloneCjsBundle();
+writeFileSync(bundleFile, bundleCode, 'utf8');
+
 const entries = [
   {
     zipPath: 'extension.json',
     data: readFileSync(resolve(extRoot, 'extension.json')),
   },
-  ...collectFiles(distDir, extRoot),
+  {
+    zipPath: 'dist/index.js',
+    data: Buffer.from(bundleCode, 'utf8'),
+  },
 ];
 
-mkdirSync(distDir, { recursive: true });
 const zipBuf = buildZip(entries);
 writeFileSync(outFile, zipBuf);
-console.log(`Packed ${entries.length} files into ${outFile} (${zipBuf.length} bytes)`);
+console.log(
+  `Packed standalone CJS .eext (${entries.length} files, ${zipBuf.length} bytes) -> ${outFile}`,
+);
