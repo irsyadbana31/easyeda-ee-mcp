@@ -1,0 +1,22 @@
+{
+  "name": "easyeda-ee-mcp",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "node ./node_modules/typescript/bin/tsc -b",
+    "typecheck": "node ./node_modules/typescript/bin/tsc -b --noEmit",
+    "test": "node ./node_modules/vitest/vitest.mjs run",
+    "demo:svg": "node ./node_modules/tsx/dist/cli.mjs packages/ee-layout/examples/run-demo.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  }
+}
