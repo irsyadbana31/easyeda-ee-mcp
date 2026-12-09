@@ -11,7 +11,8 @@
     "build": "node ./node_modules/typescript/bin/tsc -b",
     "typecheck": "node ./node_modules/typescript/bin/tsc -b --noEmit",
     "test": "node ./node_modules/vitest/vitest.mjs run",
-    "demo:svg": "node ./node_modules/tsx/dist/cli.mjs packages/ee-layout/examples/run-demo.ts"
+    "demo:svg": "node ./node_modules/tsx/dist/cli.mjs packages/ee-layout/examples/run-demo.ts",
+    "demo:verify": "node ./node_modules/tsx/dist/cli.mjs packages/ee-verifier/examples/run-verify.ts"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",

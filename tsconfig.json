@@ -2,6 +2,7 @@
   "files": [],
   "references": [
     { "path": "packages/shared" },
-    { "path": "packages/ee-layout" }
+    { "path": "packages/ee-layout" },
+    { "path": "packages/ee-verifier" }
   ]
 }

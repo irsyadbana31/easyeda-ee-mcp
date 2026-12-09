@@ -1,0 +1,21 @@
+{
+  "name": "@easyeda-ee-mcp/ee-verifier",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "node ../../node_modules/typescript/bin/tsc -b"
+  },
+  "dependencies": {
+    "@easyeda-ee-mcp/ee-layout": "0.1.0",
+    "@easyeda-ee-mcp/shared": "0.1.0"
+  }
+}
