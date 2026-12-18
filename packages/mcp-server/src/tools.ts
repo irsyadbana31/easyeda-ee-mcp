@@ -6,12 +6,10 @@ import {
   LiveSchematicSnapshotSchema,
   PcbBatchOpSchema,
   SchematicBlueprintSchema,
-  parseBlueprint,
   type IndexedPcbBatchOp,
   type LiveSchematicSnapshot,
   type PcbBatchApplyResult,
   type PcbBatchOpResult,
-  type SchematicBlueprint,
 } from '@easyeda-ee-mcp/shared';
 import { IdempotencyJournal, computeStepHash } from '@easyeda-ee-mcp/sidecar';
 import { layoutSchematic, renderSchematicSvg } from '@easyeda-ee-mcp/ee-layout';
@@ -52,84 +50,6 @@ function formatErrorResult(err: unknown) {
   return jsonResult({ ok: false, code: 'INTERNAL_ERROR', message }, true);
 }
 
-const REFERENCE_BLUEPRINT: SchematicBlueprint = {
-  title: 'ESP32-S3 Minimal Reference',
-  revision: '1.0',
-  author: 'easyeda-ee-mcp',
-  blocks: [
-    {
-      id: 'power',
-      title: 'Power Supply (5V to 3V3)',
-      role: 'power',
-      components: [
-        {
-          ref: 'U1',
-          kind: 'ic',
-          value: 'AP2112K-3.3',
-          lcsc: 'C51118',
-          roleHint: 'main',
-          pins: [
-            { number: '1', name: 'VIN', side: 'left', electricalType: 'power_in' },
-            { number: '3', name: 'EN', side: 'left', electricalType: 'input' },
-            { number: '5', name: 'VOUT', side: 'right', electricalType: 'power_out' },
-            { number: '2', name: 'GND', side: 'bottom', electricalType: 'gnd' },
-          ],
-        },
-        {
-          ref: 'C1',
-          kind: 'capacitor',
-          value: '10uF',
-          lcsc: 'C15850',
-          roleHint: 'decoupling',
-          pins: [
-            { number: '1', name: '1', side: 'top', electricalType: 'passive' },
-            { number: '2', name: '2', side: 'bottom', electricalType: 'passive' },
-          ],
-        },
-        {
-          ref: 'C2',
-          kind: 'capacitor',
-          value: '100nF',
-          lcsc: 'C14663',
-          roleHint: 'decoupling',
-          pins: [
-            { number: '1', name: '1', side: 'top', electricalType: 'passive' },
-            { number: '2', name: '2', side: 'bottom', electricalType: 'passive' },
-          ],
-        },
-      ],
-    },
-  ],
-  nets: [
-    {
-      name: '+5V',
-      kind: 'power',
-      connections: [
-        { ref: 'U1', pin: 'VIN' },
-        { ref: 'U1', pin: 'EN' },
-        { ref: 'C1', pin: '1' },
-      ],
-    },
-    {
-      name: '+3V3',
-      kind: 'power',
-      connections: [
-        { ref: 'U1', pin: 'VOUT' },
-        { ref: 'C2', pin: '1' },
-      ],
-    },
-    {
-      name: 'GND',
-      kind: 'gnd',
-      connections: [
-        { ref: 'U1', pin: 'GND' },
-        { ref: 'C1', pin: '2' },
-        { ref: 'C2', pin: '2' },
-      ],
-    },
-  ],
-};
-
 export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): void {
   // 1. ee_doctor
   server.registerTool(
@@ -160,34 +80,7 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
     },
   );
 
-  // 2. ee_validate_blueprint
-  server.registerTool(
-    'ee_validate_blueprint',
-    {
-      description:
-        'Validate a SchematicBlueprint JSON object against the schema (blocks, components, pins, nets) without requiring EasyEDA.',
-      inputSchema: {
-        blueprint: SchematicBlueprintSchema,
-      },
-    },
-    async ({ blueprint }) => {
-      try {
-        const bp = parseBlueprint(blueprint);
-        const componentCount = bp.blocks.reduce((sum, b) => sum + b.components.length, 0);
-        return jsonResult({
-          valid: true,
-          title: bp.title,
-          blockCount: bp.blocks.length,
-          componentCount,
-          netCount: bp.nets.length,
-        });
-      } catch (err) {
-        return formatErrorResult(err);
-      }
-    },
-  );
-
-  // 3. ee_verify_schematic
+  // 2. ee_verify_schematic
   server.registerTool(
     'ee_verify_schematic',
     {
@@ -279,18 +172,7 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
     },
   );
 
-  // 6. ee_get_example_blueprint
-  server.registerTool(
-    'ee_get_example_blueprint',
-    {
-      description:
-        'Return a minimal valid SchematicBlueprint example showing the exact JSON structure expected by ee_layout_schematic, ee_verify_schematic, and ee_apply_schematic.',
-      inputSchema: {},
-    },
-    async () => jsonResult(REFERENCE_BLUEPRINT),
-  );
-
-  // 7. ee_read_live_schematic
+  // 5. ee_read_live_schematic
   server.registerTool(
     'ee_read_live_schematic',
     {

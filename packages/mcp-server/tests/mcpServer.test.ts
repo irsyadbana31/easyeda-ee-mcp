@@ -66,7 +66,7 @@ describe('MCP Server & WebSocket Bridge Integration', () => {
     return ws;
   }
 
-  it('registers 18 focused MCP tools (12 core EE + 6 sidecar)', async () => {
+  it('registers 16 focused MCP tools (10 core EE + 6 sidecar)', async () => {
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
     expect(names).toEqual([
@@ -74,13 +74,11 @@ describe('MCP Server & WebSocket Bridge Integration', () => {
       'ee_audit_live_schematic',
       'ee_batch_pcb_ops',
       'ee_doctor',
-      'ee_get_example_blueprint',
       'ee_layout_schematic',
       'ee_read_live_schematic',
       'ee_render_svg',
       'ee_run_checks_and_export',
       'ee_search_library',
-      'ee_validate_blueprint',
       'ee_verify_schematic',
       'sidecar_audit_snapshot',
       'sidecar_import_placement_context',

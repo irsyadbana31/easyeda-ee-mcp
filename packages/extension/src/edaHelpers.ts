@@ -1,0 +1,327 @@
+import type { PlacedPin } from '@easyeda-ee-mcp/shared';
+import type { EdaPinInfo, EdaRuntime } from './edaTypes.js';
+
+export function mapDocumentType(code?: number): 'schematic' | 'pcb' | 'none' {
+  if (code === 1) return 'schematic';
+  if (code === 3) return 'pcb';
+  return 'none';
+}
+
+export function safeReadState(obj: unknown, key: string): unknown {
+  if (!obj || typeof obj !== 'object') return undefined;
+  const rec = obj as Record<string, unknown>;
+  const lower = key.length > 0 ? key.charAt(0).toLowerCase() + key.slice(1) : key;
+
+  const getter = rec[`getState_${key}`];
+  if (typeof getter === 'function') {
+    try {
+      const val = (getter as () => unknown).call(obj);
+      if (val !== undefined) return val;
+    } catch {
+      // ignore
+    }
+  }
+
+  if (typeof rec.getState === 'function') {
+    try {
+      const st = (rec.getState as () => unknown).call(obj);
+      if (st && typeof st === 'object') {
+        const sRec = st as Record<string, unknown>;
+        if (key in sRec && sRec[key] !== undefined) return sRec[key];
+        if (lower in sRec && sRec[lower] !== undefined) return sRec[lower];
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  if (rec.state && typeof rec.state === 'object') {
+    const sRec = rec.state as Record<string, unknown>;
+    if (key in sRec && sRec[key] !== undefined) return sRec[key];
+    if (lower in sRec && sRec[lower] !== undefined) return sRec[lower];
+  }
+
+  if (lower in rec && rec[lower] !== undefined) return rec[lower];
+  if (key in rec && rec[key] !== undefined) return rec[key];
+  return undefined;
+}
+
+export function extractPrimitiveId(obj: unknown): string | undefined {
+  const direct = safeReadState(obj, 'PrimitiveId') ?? safeReadState(obj, 'Uuid');
+  return typeof direct === 'string' && direct.length > 0 ? direct : undefined;
+}
+
+export function normalizePin(
+  raw: unknown,
+): EdaPinInfo & { rotation?: number; isNative: boolean } {
+  const rec = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const isNative =
+    typeof rec.getState_PinNumber === 'function' ||
+    typeof rec.getState === 'function' ||
+    (rec.state !== undefined && typeof rec.state === 'object');
+
+  const primitiveId = extractPrimitiveId(raw) ?? '';
+  const pinNumber = String(safeReadState(raw, 'PinNumber') ?? '');
+  const pinName = String(safeReadState(raw, 'PinName') ?? pinNumber);
+  const rawX = safeReadState(raw, 'X');
+  const rawY = safeReadState(raw, 'Y');
+  const rawRot = safeReadState(raw, 'Rotation');
+
+  return {
+    primitiveId,
+    pinNumber,
+    pinName,
+    x: typeof rawX === 'number' ? rawX : 0,
+    y: typeof rawY === 'number' ? rawY : 0,
+    rotation: typeof rawRot === 'number' ? rawRot : undefined,
+    isNative,
+  };
+}
+
+export function normalizeComponent(raw: unknown) {
+  const primitiveId = extractPrimitiveId(raw) ?? '';
+  const designator = safeReadState(raw, 'Designator');
+  const name = safeReadState(raw, 'Name');
+  const x = safeReadState(raw, 'X');
+  const y = safeReadState(raw, 'Y');
+  const rotation = safeReadState(raw, 'Rotation');
+  const supplierId = safeReadState(raw, 'SupplierId');
+  const manufacturerId = safeReadState(raw, 'ManufacturerId');
+  const compType = safeReadState(raw, 'ComponentType');
+  return {
+    primitiveId,
+    designator: typeof designator === 'string' ? designator : undefined,
+    name: typeof name === 'string' ? name : undefined,
+    x: typeof x === 'number' ? x : 0,
+    y: typeof y === 'number' ? y : 0,
+    rotation: typeof rotation === 'number' ? rotation : undefined,
+    supplierId: typeof supplierId === 'string' ? supplierId : undefined,
+    manufacturerId: typeof manufacturerId === 'string' ? manufacturerId : undefined,
+    componentType: typeof compType === 'string' ? compType : undefined,
+  };
+}
+
+export function inferPinSide(
+  pin: { x: number; y: number; rotation?: number; isNative: boolean },
+  center: { x: number; y: number },
+  fallbackSide: PlacedPin['side'],
+): PlacedPin['side'] {
+  if (pin.isNative && typeof pin.rotation === 'number') {
+    const norm = ((Math.round(pin.rotation / 90) * 90) % 360 + 360) % 360;
+    if (norm === 0) return 'right';
+    if (norm === 180) return 'left';
+    if (norm === 90) return 'top';
+    if (norm === 270) return 'bottom';
+  }
+  const dx = pin.x - center.x;
+  const dy = pin.y - center.y;
+  if (Math.abs(dx) < 1e-6 && Math.abs(dy) < 1e-6) return fallbackSide;
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    return dx < 0 ? 'left' : 'right';
+  }
+  if (pin.isNative) {
+    return dy >= 0 ? 'top' : 'bottom';
+  }
+  return dy <= 0 ? 'top' : 'bottom';
+}
+
+export function splitWireAtJunctions(
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  junctions: Array<{ x: number; y: number }>,
+): number[][] {
+  if (x1 === x2) {
+    const minY = Math.min(y1, y2);
+    const maxY = Math.max(y1, y2);
+    const splits = junctions
+      .filter((j) => j.x === x1 && j.y > minY && j.y < maxY)
+      .map((j) => j.y)
+      .sort((a, b) => a - b);
+    if (splits.length === 0) return [[x1, y1, x2, y2]];
+    const pts = [minY, ...Array.from(new Set(splits)), maxY];
+    const out: number[][] = [];
+    for (let i = 0; i < pts.length - 1; i++) {
+      out.push([x1, pts[i], x1, pts[i + 1]]);
+    }
+    return out;
+  }
+  if (y1 === y2) {
+    const minX = Math.min(x1, x2);
+    const maxX = Math.max(x1, x2);
+    const splits = junctions
+      .filter((j) => j.y === y1 && j.x > minX && j.x < maxX)
+      .map((j) => j.x)
+      .sort((a, b) => a - b);
+    if (splits.length === 0) return [[x1, y1, x2, y2]];
+    const pts = [minX, ...Array.from(new Set(splits)), maxX];
+    const out: number[][] = [];
+    for (let i = 0; i < pts.length - 1; i++) {
+      out.push([pts[i], y1, pts[i + 1], y1]);
+    }
+    return out;
+  }
+  return [[x1, y1, x2, y2]];
+}
+
+export function summarizeCheckResult(result: unknown): {
+  ok: boolean;
+  violationCount: number;
+} {
+  if (result === false) return { ok: false, violationCount: 1 };
+  if (Array.isArray(result)) {
+    return { ok: result.length === 0, violationCount: result.length };
+  }
+  if (result && typeof result === 'object') {
+    const obj = result as Record<string, unknown>;
+    if (obj.passed === false) {
+      const count = typeof obj.errorCount === 'number' ? obj.errorCount : 1;
+      return { ok: false, violationCount: count };
+    }
+    if (typeof obj.errorCount === 'number' && obj.errorCount > 0) {
+      return { ok: false, violationCount: obj.errorCount };
+    }
+    if (Array.isArray(obj.errors) && obj.errors.length > 0) {
+      return { ok: false, violationCount: obj.errors.length };
+    }
+  }
+  return { ok: true, violationCount: 0 };
+}
+
+export async function serializeExportFile(
+  raw: unknown,
+  format: string,
+): Promise<Record<string, unknown>> {
+  if (raw && typeof raw === 'object') {
+    const blobLike = raw as {
+      name?: string;
+      size?: number;
+      type?: string;
+      text?: () => Promise<string>;
+      arrayBuffer?: () => Promise<ArrayBuffer>;
+    };
+    if (typeof blobLike.arrayBuffer === 'function' || typeof blobLike.text === 'function') {
+      const fileName = blobLike.name ?? `export.${format}`;
+      const sizeBytes = typeof blobLike.size === 'number' ? blobLike.size : 0;
+      if ((format === 'bom' || format === 'netlist') && typeof blobLike.text === 'function') {
+        const text = await blobLike.text();
+        return { fileName, sizeBytes: sizeBytes || text.length, mimeType: blobLike.type, text };
+      }
+      if (typeof blobLike.arrayBuffer === 'function') {
+        const buf = Buffer.from(await blobLike.arrayBuffer());
+        return {
+          fileName,
+          sizeBytes: sizeBytes || buf.length,
+          mimeType: blobLike.type,
+          base64: buf.toString('base64'),
+        };
+      }
+    }
+  }
+  return { raw };
+}
+
+function extractPageUuid(raw: unknown): string | undefined {
+  if (!raw) return undefined;
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      const id = extractPageUuid(item);
+      if (id) return id;
+    }
+    return undefined;
+  }
+  const direct =
+    safeReadState(raw, 'Uuid') ??
+    safeReadState(raw, 'DocumentUuid') ??
+    safeReadState(raw, 'PageUuid');
+  return typeof direct === 'string' && direct.length > 0 ? direct : undefined;
+}
+
+export async function readCurrentDocInfo(eda: EdaRuntime) {
+  const fromSelect = eda.dmt_SelectControl?.getCurrentDocumentInfo
+    ? await eda.dmt_SelectControl.getCurrentDocumentInfo().catch(() => null)
+    : null;
+  if (fromSelect && (fromSelect.uuid || fromSelect.documentType)) return fromSelect;
+  const fromEditor = eda.dmt_EditorControl?.getCurrentDocumentInfo
+    ? await eda.dmt_EditorControl.getCurrentDocumentInfo().catch(() => null)
+    : null;
+  return fromEditor ?? fromSelect;
+}
+
+export async function ensureActiveSchematicPage(
+  eda: EdaRuntime,
+): Promise<{ activated: boolean; pageUuid?: string }> {
+  const docInfo = await readCurrentDocInfo(eda);
+  if (docInfo?.documentType === 1 && docInfo.uuid) {
+    return { activated: false, pageUuid: docInfo.uuid };
+  }
+
+  let pageUuid: string | undefined;
+  if (eda.dmt_Schematic?.getCurrentSchematicPageInfo) {
+    const cur = await eda.dmt_Schematic.getCurrentSchematicPageInfo().catch(() => null);
+    pageUuid = extractPageUuid(cur);
+  }
+  if (!pageUuid && eda.dmt_Schematic?.getAllSchematicPagesInfo) {
+    const all = await eda.dmt_Schematic.getAllSchematicPagesInfo().catch(() => null);
+    pageUuid = extractPageUuid(all);
+  }
+
+  if (pageUuid && eda.dmt_EditorControl?.openDocument) {
+    await eda.dmt_EditorControl.openDocument(pageUuid);
+    return { activated: true, pageUuid };
+  }
+  return { activated: false, pageUuid };
+}
+
+export async function ensureActivePcbDocument(
+  eda: EdaRuntime,
+): Promise<{ activated: boolean; pcbUuid?: string }> {
+  const docInfo = await readCurrentDocInfo(eda);
+  if (docInfo?.documentType === 3 && docInfo.uuid) {
+    return { activated: false, pcbUuid: docInfo.uuid };
+  }
+
+  let pcbUuid: string | undefined;
+  if (eda.dmt_Pcb?.getCurrentPcbInfo) {
+    const cur = await eda.dmt_Pcb.getCurrentPcbInfo().catch(() => null);
+    pcbUuid = extractPageUuid(cur);
+  }
+  if (!pcbUuid && eda.dmt_Pcb?.getAllPcbsInfo) {
+    const all = await eda.dmt_Pcb.getAllPcbsInfo().catch(() => null);
+    pcbUuid = extractPageUuid(all);
+  }
+
+  if (pcbUuid && eda.dmt_EditorControl?.openDocument) {
+    await eda.dmt_EditorControl.openDocument(pcbUuid);
+    return { activated: true, pcbUuid };
+  }
+  return { activated: false, pcbUuid };
+}
+
+export async function getEditorStatus(eda: EdaRuntime) {
+  const version = eda.sys_Environment?.getEditorCurrentVersion
+    ? await eda.sys_Environment.getEditorCurrentVersion()
+    : undefined;
+  const docInfo = await readCurrentDocInfo(eda);
+  let projectName = docInfo?.projectName;
+  if (!projectName && eda.dmt_Project?.getCurrentProjectInfo) {
+    const proj = await eda.dmt_Project.getCurrentProjectInfo().catch(() => null);
+    projectName = proj?.name;
+  }
+
+  const documentType = mapDocumentType(docInfo?.documentType);
+  let availableSchematicPages: number | undefined;
+  if (documentType === 'none' && eda.dmt_Schematic?.getAllSchematicPagesInfo) {
+    const pages = await eda.dmt_Schematic.getAllSchematicPagesInfo().catch(() => null);
+    if (Array.isArray(pages)) availableSchematicPages = pages.length;
+  }
+
+  return {
+    easyedaVersion: version,
+    projectName,
+    documentType,
+    documentUuid: docInfo?.uuid,
+    ...(availableSchematicPages !== undefined ? { availableSchematicPages } : {}),
+  };
+}

@@ -1,6 +1,6 @@
 # easyeda-ee-mcp
 
-EE-grade schematic layout engine, live EE quality auditor, circuit verifier, transactional batch PCB engine, 0-lock PCB/BOM multi-agent sidecar for `oaslananka/easyeda-mcp-pro` (`v1.30.2`), **18-tool MCP server** (`stdio`), and EasyEDA Pro V4 connector (`.eext`) — **MIT licensed**.
+EE-grade schematic layout engine, live EE quality auditor, circuit verifier, transactional batch PCB engine, 0-lock PCB/BOM multi-agent sidecar for `oaslananka/easyeda-mcp-pro` (`v1.30.2`), **16-tool MCP server** (`stdio`), and EasyEDA Pro V4 connector (`.eext`) — **MIT licensed**.
 
 Instead of letting an LLM guess raw `(x, y)` coordinates (which produces overlapping wires and "AI-looking" pin-stub soup), this project provides two complementary capabilities:
 
@@ -26,24 +26,22 @@ See also:
 - [docs/agy-parallel-oaslananka-playbook.md](./docs/agy-parallel-oaslananka-playbook.md) — Parallel multi-agent workflow alongside `oaslananka v1.30.2`.
 - [workflows/parallel_pcb_audit_patch.py](./workflows/parallel_pcb_audit_patch.py) — `run_workflow` script orchestrating 3 parallel specialist agents (`BOM_Protection_Agent`, `RF_EMC_Placement_Agent`, `Routing_DFM_Agent`).
 
-## MCP Tool Reference (18 Tools)
+## MCP Tool Reference (16 Tools)
 
-### Core EE Schematic & Batch PCB Tools (12)
+### Core EE Schematic & Batch PCB Tools (10)
 
 | # | Tool | Mode | Description |
 | :--- | :--- | :--- | :--- |
 | 1 | `ee_doctor` | Offline | Check EasyEDA Pro WS bridge status (`ws://127.0.0.1:8765`), active project, and document info. |
-| 2 | `ee_get_example_blueprint` | Offline | Return minimal valid `SchematicBlueprint` JSON reference. |
-| 3 | `ee_validate_blueprint` | Offline | Validate `SchematicBlueprint` schema offline. |
-| 4 | `ee_verify_schematic` | Offline | Run ERC rules + EE circuit assertions (USB-C 5.1k CC, I2C pull-ups, IC decoupling, LED resistor, EN/RST pull-up) + layout lint. |
-| 5 | `ee_layout_schematic` | Offline | Compute deterministic 100-mil grid EE layout (frames, L-to-R signal flow, VCC-up/GND-down, orthogonal wires, anti-collision labels). |
-| 6 | `ee_render_svg` | Offline | Render EasyEDA-style schematic SVG preview (inline or saved to disk). |
-| 7 | `ee_read_live_schematic` | `.eext` Bridge | Read structured pin-exact snapshot from open EasyEDA Pro schematic. |
-| 8 | `ee_apply_schematic` | `.eext` Bridge | Verify + layout + write `SchematicBlueprint` to live EasyEDA Pro (`confirmWrite=true`, 0 errors required). |
-| 9 | `ee_search_library` | `.eext` Bridge | Search components/devices in connected EasyEDA Pro / LCSC library. |
-| 10 | `ee_run_checks_and_export` | `.eext` Bridge | Run native EasyEDA ERC/DRC, save, or export BOM/Gerber/Netlist/PDF (`confirmAction=true` for save/export). |
-| 11 | `ee_audit_live_schematic` | Offline / `.eext` | Score a live EasyEDA schematic (or offline snapshot) `0–100` (Grade `A–F`) against 11 EE drafting rules (pin-stub soup, horizontal power passives, IC GND label walls, NC net shorts, collisions, sheet/title-block overflow). |
-| 12 | `ee_batch_pcb_ops` | `.eext` Bridge | Execute up to 1,000 PCB operations (`move_component`, `delete_primitives`, `add_track`, `add_via`, `add_text`, `modify_text`, `rebuild_pours`, `drc`, `save`) in 1 transactional batch inside EasyEDA Pro (`120s` timeout) with LIFO rollback on failure and optional JSONL `IdempotencyJournal` resume. |
+| 2 | `ee_verify_schematic` | Offline | Run ERC rules + EE circuit assertions (USB-C 5.1k CC, I2C pull-ups, IC decoupling, LED resistor, EN/RST pull-up) + layout lint on a `SchematicBlueprint`. |
+| 3 | `ee_layout_schematic` | Offline | Compute deterministic 100-mil grid EE layout (frames, L-to-R signal flow, VCC-up/GND-down, orthogonal wires, anti-collision labels). |
+| 4 | `ee_render_svg` | Offline | Render EasyEDA-style schematic SVG preview (inline or saved to disk). |
+| 5 | `ee_read_live_schematic` | `.eext` Bridge | Read structured pin-exact snapshot from open EasyEDA Pro schematic. |
+| 6 | `ee_apply_schematic` | `.eext` Bridge | Verify + layout + write `SchematicBlueprint` to live EasyEDA Pro (`confirmWrite=true`, 0 errors required). |
+| 7 | `ee_search_library` | `.eext` Bridge | Search components/devices in connected EasyEDA Pro / LCSC library. |
+| 8 | `ee_run_checks_and_export` | `.eext` Bridge | Run native EasyEDA ERC/DRC, save, or export BOM/Gerber/Netlist/PDF (`confirmAction=true` for save/export). |
+| 9 | `ee_audit_live_schematic` | Offline / `.eext` | Score a live EasyEDA schematic (or offline snapshot) `0–100` (Grade `A–F`) against 11 EE drafting rules (pin-stub soup, horizontal power passives, IC GND label walls, NC net shorts, collisions, sheet/title-block overflow). |
+| 10 | `ee_batch_pcb_ops` | `.eext` Bridge | Execute up to 1,000 PCB operations (`move_component`, `delete_primitives`, `add_track`, `add_via`, `add_text`, `modify_text`, `rebuild_pours`, `drc`, `save`) in 1 transactional batch inside EasyEDA Pro (`120s` timeout) with LIFO rollback on failure and optional JSONL `IdempotencyJournal` resume. |
 
 ### Multi-Agent PCB & BOM Sidecar Tools (6)
 
@@ -138,7 +136,7 @@ For generic MCP clients (Claude Desktop, Cursor, VS Code, Codex, or manual `mcp_
 
 1. **MCP Transport, EE Verifier & SVG Layout Engine (Offline):**
    - Call `ee_doctor` (confirms server & WS port bound)
-   - Call `ee_get_example_blueprint` -> `ee_verify_schematic` -> `ee_render_svg`
+   - Call `ee_verify_schematic` -> `ee_render_svg` on your `SchematicBlueprint`
 2. **Sidecar Audit & Disk Artifact Verification (Offline + LCSC Stock):**
    - Call `sidecar_import_placement_context` (from `oaslananka v1.30.2`) or `sidecar_parse_jlcpcb_csvs`
    - Call `sidecar_audit_snapshot` with `checkLiveStock: true`

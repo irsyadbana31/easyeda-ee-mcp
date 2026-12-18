@@ -63,14 +63,6 @@ export function eeMcpShowStatus(): void {
   );
 }
 
-// Keep module-level aliases for callers, but expose ONLY prefixed eeMcp* names on globals
-export {
-  eeMcpConnect as connect,
-  eeMcpReconnect as reconnect,
-  eeMcpDisconnect as disconnect,
-  eeMcpShowStatus as showStatus,
-};
-
 export function exposeEeMcpCommands(): void {
   const targets: unknown[] = [globalThis, typeof eda !== 'undefined' ? eda : undefined];
   for (const target of targets) {

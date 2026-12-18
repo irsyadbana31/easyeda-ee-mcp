@@ -1,5 +1,8 @@
 node_modules/
 dist/
 examples/output/
+packages/ee-layout/examples/output/
 *.tsbuildinfo
 .DS_Store
+live-harness.py
+live-test.log
