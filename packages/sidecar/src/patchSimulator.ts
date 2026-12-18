@@ -5,6 +5,7 @@ import type {
   BoardSnapshot,
   PatchOperation,
   PatchPlan,
+  PcbLayer,
 } from './snapshotTypes.js';
 
 export interface PatchConflict {
@@ -36,102 +37,211 @@ export interface SimulationResult {
   simulatedSnapshot: BoardSnapshot;
 }
 
-function compileOperation(
-  op: PatchOperation,
-  stepIndex: number,
-  boardUuid: string,
-): CompiledOaslanankaCall {
-  switch (op.op) {
-    case 'move_component':
-      return {
-        stepIndex,
-        stepKey: `move:${op.ref}`,
-        toolName: 'easyeda_pcb_move_component',
-        args: {
-          boardUuid,
-          designator: op.ref,
-          xMil: op.xMil,
-          yMil: op.yMil,
-          ...(op.rotationDeg !== undefined ? { rotationDeg: op.rotationDeg } : {}),
-          confirmWrite: true,
-        },
-        reason: op.reason,
-      };
-    case 'swap_bom_part':
-      return {
-        stepIndex,
-        stepKey: `swap_bom:${op.ref}:${op.newLcsc}`,
-        toolName: 'easyeda_library_update_device_metadata',
-        args: {
-          boardUuid,
-          designator: op.ref,
-          value: op.newValue,
-          lcsc: op.newLcsc,
-          ...(op.newMpn ? { mpn: op.newMpn } : {}),
-          confirmWrite: true,
-        },
-        reason: op.reason,
-      };
-    case 'replace_track':
-      return {
-        stepIndex,
-        stepKey: `track:${op.trackId ?? op.net}:${stepIndex}`,
-        toolName: 'easyeda_pcb_add_track',
-        args: {
-          boardUuid,
-          ...(op.trackId ? { replaceTrackId: op.trackId } : {}),
-          net: op.net,
-          layer: op.layer,
-          widthMil: op.widthMil,
-          points: op.points,
-          confirmWrite: true,
-        },
-        reason: op.reason,
-      };
-    case 'add_component':
-      return {
-        stepIndex,
-        stepKey: `add_comp:${op.component.ref}`,
-        toolName: 'easyeda_pcb_place_component',
-        args: {
-          boardUuid,
-          designator: op.component.ref,
-          value: op.component.value,
-          ...(op.component.lcsc ? { lcsc: op.component.lcsc } : {}),
-          layer: op.component.layer,
-          xMil: op.component.xMil,
-          yMil: op.component.yMil,
-          rotationDeg: op.component.rotationDeg,
-          confirmWrite: true,
-        },
-        reason: op.reason,
-      };
-    case 'add_keepout':
-      return {
-        stepIndex,
-        stepKey: `add_keepout:${op.keepout.id ?? stepIndex}`,
-        toolName: 'easyeda_pcb_add_region',
-        args: {
-          boardUuid,
-          type: 'keepout',
-          xMil: op.keepout.xMil,
-          yMil: op.keepout.yMil,
-          widthMil: op.keepout.widthMil,
-          heightMil: op.keepout.heightMil,
-          layers: op.keepout.layers,
-          confirmWrite: true,
-        },
-        reason: op.reason,
-      };
-    case 'raw_oaslananka_call':
-      return {
-        stepIndex,
-        stepKey: `raw:${op.toolName}:${stepIndex}`,
-        toolName: op.toolName,
-        args: op.args,
-        reason: op.reason,
-      };
+function layerToNumber(layer: PcbLayer | string): number {
+  if (layer === 'L1' || layer === 'TOP' || layer === '1') return 1;
+  if (layer === 'L2' || layer === 'BOTTOM' || layer === '2') return 2;
+  if (layer === 'L15' || layer === '15') return 15;
+  if (layer === 'L16' || layer === '16') return 16;
+  return 1;
+}
+
+function compileOperations(
+  snapshot: BoardSnapshot,
+  plans: PatchPlan[],
+): CompiledOaslanankaCall[] {
+  const compiledCalls: CompiledOaslanankaCall[] = [];
+  const pcbUuid = snapshot.pcbUuid;
+  const schematicPageUuid = snapshot.schematicPageUuid;
+
+  const primIdByRef = new Map<string, string>();
+  const schIdByRef = new Map<string, string>();
+  for (const c of snapshot.components) {
+    if (c.primitiveId) primIdByRef.set(c.ref, c.primitiveId);
+    if (c.schematicPrimitiveId) schIdByRef.set(c.ref, c.schematicPrimitiveId);
   }
+
+  const batchPlacements: Array<{
+    primitiveId: string;
+    x: number;
+    y: number;
+    rotation?: number;
+  }> = [];
+  const batchReasons: string[] = [];
+  let addedComponentsCount = 0;
+  let stepIndex = 0;
+
+  for (const plan of plans) {
+    for (const op of plan.operations) {
+      if (op.op === 'move_component') {
+        const primId = op.primitiveId ?? primIdByRef.get(op.ref);
+        if (primId) {
+          batchPlacements.push({
+            primitiveId: primId,
+            x: op.xMil,
+            y: op.yMil,
+            ...(op.rotationDeg !== undefined ? { rotation: op.rotationDeg } : {}),
+          });
+          batchReasons.push(`${op.ref}: ${op.reason}`);
+        } else {
+          compiledCalls.push({
+            stepIndex: stepIndex++,
+            stepKey: `move:${op.ref}`,
+            toolName: 'easyeda_pcb_modify_component',
+            args: {
+              primitiveId: `<RESOLVE_PRIMITIVE_ID:${op.ref}>`,
+              mode: 'apply',
+              xMil: op.xMil,
+              yMil: op.yMil,
+              ...(op.rotationDeg !== undefined ? { rotationDeg: op.rotationDeg } : {}),
+              confirmWrite: true,
+              ...(pcbUuid ? { expectedPcbUuid: pcbUuid } : {}),
+            },
+            reason: `${op.reason} (resolve primitiveId from easyeda_pcb_placement_context)`,
+          });
+        }
+        continue;
+      }
+
+      if (op.op === 'swap_bom_part') {
+        const schId = op.schematicPrimitiveId ?? schIdByRef.get(op.ref);
+        compiledCalls.push({
+          stepIndex: stepIndex++,
+          stepKey: `swap_bom:${op.ref}:${op.newLcsc}`,
+          toolName: 'easyeda_schematic_modify_primitive',
+          args: {
+            primitiveId: schId ?? `<RESOLVE_SCH_PRIMITIVE_ID:${op.ref}>`,
+            property: {
+              Value: op.newValue,
+              'Supplier Part': op.newLcsc,
+              ...(op.newMpn ? { 'Manufacturer Part': op.newMpn } : {}),
+            },
+            confirmWrite: true,
+            ...(schematicPageUuid ? { expectedSchematicPageUuid: schematicPageUuid } : {}),
+          },
+          reason: op.reason,
+        });
+        continue;
+      }
+
+      if (op.op === 'replace_track') {
+        compiledCalls.push({
+          stepIndex: stepIndex++,
+          stepKey: `track:${op.trackId ?? op.net}:${stepIndex}`,
+          toolName: 'easyeda_pcb_add_track',
+          args: {
+            points: op.points.map((p) => ({ x: p.xMil, y: p.yMil })),
+            layer: layerToNumber(op.layer),
+            width: op.widthMil,
+            netName: op.net,
+            confirmWrite: true,
+            ...(pcbUuid ? { expectedPcbUuid: pcbUuid } : {}),
+          },
+          reason: op.reason,
+        });
+        continue;
+      }
+
+      if (op.op === 'add_component') {
+        addedComponentsCount++;
+        compiledCalls.push({
+          stepIndex: stepIndex++,
+          stepKey: `add_comp:${op.component.ref}`,
+          toolName: 'easyeda_schematic_place_component',
+          args: {
+            deviceItem: op.deviceItem ?? {
+              name: op.component.value,
+              supplierId: op.component.lcsc,
+            },
+            x: op.component.xMil,
+            y: op.component.yMil,
+            designator: op.component.ref,
+            rotation: op.component.rotationDeg,
+            addIntoBom: true,
+            addIntoPcb: true,
+            confirmWrite: true,
+            ...(schematicPageUuid ? { expectedSchematicPageUuid: schematicPageUuid } : {}),
+          },
+          reason: op.reason,
+        });
+        continue;
+      }
+
+      if (op.op === 'add_keepout') {
+        const layerVal =
+          op.keepout.layers.length >= 2 ? 12 : layerToNumber(op.keepout.layers[0]);
+        compiledCalls.push({
+          stepIndex: stepIndex++,
+          stepKey: `add_keepout:${op.keepout.id ?? stepIndex}`,
+          toolName: 'easyeda_pcb_add_region',
+          args: {
+            layer: layerVal,
+            polygon: [
+              'R',
+              op.keepout.xMil,
+              op.keepout.yMil,
+              op.keepout.widthMil,
+              op.keepout.heightMil,
+              0,
+            ],
+            ruleType: [
+              'NO_COMPONENTS',
+              'NO_WIRES',
+              'NO_FILLS',
+              'NO_POURS',
+              'NO_INNER_ELECTRICAL_LAYERS',
+            ],
+            confirmWrite: true,
+            ...(pcbUuid ? { expectedPcbUuid: pcbUuid } : {}),
+          },
+          reason: op.reason,
+        });
+        continue;
+      }
+
+      if (op.op === 'raw_oaslananka_call') {
+        compiledCalls.push({
+          stepIndex: stepIndex++,
+          stepKey: `raw:${op.toolName}:${stepIndex}`,
+          toolName: op.toolName,
+          args: op.args,
+          reason: op.reason,
+        });
+      }
+    }
+  }
+
+  // Group resolved component moves into chunks of <= 64 for easyeda_pcb_place_batch
+  for (let i = 0; i < batchPlacements.length; i += 64) {
+    const chunk = batchPlacements.slice(i, i + 64);
+    const reasons = batchReasons.slice(i, i + 64).join('; ');
+    compiledCalls.unshift({
+      stepIndex: 0,
+      stepKey: `place_batch:${i}`,
+      toolName: 'easyeda_pcb_place_batch',
+      args: {
+        mode: 'apply',
+        placements: chunk,
+        confirmWrite: true,
+        ...(pcbUuid ? { expectedPcbUuid: pcbUuid } : {}),
+      },
+      reason: reasons,
+    });
+  }
+
+  if (addedComponentsCount > 0) {
+    compiledCalls.push({
+      stepIndex: compiledCalls.length,
+      stepKey: 'sync_to_pcb',
+      toolName: 'easyeda_schematic_sync_to_pcb',
+      args: {
+        confirmWrite: true,
+        ...(pcbUuid ? { expectedPcbUuid: pcbUuid } : {}),
+      },
+      reason: `Sync ${addedComponentsCount} newly added schematic component(s) to PCB`,
+    });
+  }
+
+  return compiledCalls.map((c, idx) => ({ ...c, stepIndex: idx }));
 }
 
 export async function mergeAndSimulatePatches(
@@ -193,15 +303,9 @@ export async function mergeAndSimulatePatches(
     }
   }
 
-  // Clone snapshot and apply operations in RAM
   const sim = structuredClone(snapshot);
-  const compiledCalls: CompiledOaslanankaCall[] = [];
-  let stepIndex = 0;
-
   for (const plan of plans) {
     for (const op of plan.operations) {
-      compiledCalls.push(compileOperation(op, stepIndex++, snapshot.boardUuid));
-
       if (op.op === 'move_component') {
         const target = sim.components.find((c) => c.ref === op.ref);
         if (target) {
@@ -238,6 +342,7 @@ export async function mergeAndSimulatePatches(
     }
   }
 
+  const compiledCalls = compileOperations(snapshot, plans);
   const afterLint = runPcbDfmLint(sim);
   const afterBom = await auditBomAndStock(sim, { checkLiveStock: false });
   const afterDiagnostics = [...afterLint, ...afterBom.diagnostics];

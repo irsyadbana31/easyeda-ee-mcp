@@ -29,6 +29,8 @@ export const PcbComponentSnapshotSchema = z.object({
   dnp: z.boolean().optional(),
   role: ComponentRoleSchema.optional(),
   targetIcRef: z.string().optional(),
+  primitiveId: z.string().optional(),
+  schematicPrimitiveId: z.string().optional(),
 });
 export type PcbComponentSnapshot = z.infer<typeof PcbComponentSnapshotSchema>;
 
@@ -82,6 +84,8 @@ export type PcbKeepoutSnapshot = z.infer<typeof PcbKeepoutSnapshotSchema>;
 
 export const BoardSnapshotSchema = z.object({
   boardUuid: z.string().min(1),
+  pcbUuid: z.string().optional(),
+  schematicPageUuid: z.string().optional(),
   boardName: z.string().min(1),
   widthMil: z.number().positive(),
   heightMil: z.number().positive(),
@@ -97,6 +101,7 @@ export const PatchOperationSchema = z.discriminatedUnion('op', [
   z.object({
     op: z.literal('move_component'),
     ref: z.string().min(1),
+    primitiveId: z.string().optional(),
     xMil: z.number(),
     yMil: z.number(),
     rotationDeg: z.number().optional(),
@@ -105,6 +110,7 @@ export const PatchOperationSchema = z.discriminatedUnion('op', [
   z.object({
     op: z.literal('swap_bom_part'),
     ref: z.string().min(1),
+    schematicPrimitiveId: z.string().optional(),
     newValue: z.string().min(1),
     newLcsc: z.string().min(1),
     newMpn: z.string().optional(),
@@ -123,6 +129,7 @@ export const PatchOperationSchema = z.discriminatedUnion('op', [
   z.object({
     op: z.literal('add_component'),
     component: PcbComponentSnapshotSchema,
+    deviceItem: z.record(z.unknown()).optional(),
     reason: z.string().min(1),
   }),
   z.object({

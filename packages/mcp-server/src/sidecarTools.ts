@@ -9,6 +9,7 @@ import {
   computeStepHash,
   mergeAndSimulatePatches,
   parseEasyEdaCsvToSnapshot,
+  parsePlacementContextToSnapshot,
   runPcbDfmLint,
   verifyEproSaveOnDisk,
   verifyJlcpcbExportDir,
@@ -72,7 +73,7 @@ export function registerSidecarTools(server: McpServer): void {
     'sidecar_merge_and_simulate_patches',
     {
       description:
-        'Merge parallel PatchPlans from multiple specialist agents, detect inter-agent conflicts, simulate all changes in RAM, run PCB/BOM linter, and compile ordered oaslananka MCP calls ready for batch replay.',
+        'Merge parallel PatchPlans from multiple specialist agents, detect inter-agent conflicts, simulate all changes in RAM, run PCB/BOM linter, and compile ordered oaslananka v1.30.2 MCP calls ready for batch replay.',
       inputSchema: {
         snapshot: BoardSnapshotSchema,
         plans: z.array(PatchPlanSchema).min(1),
@@ -215,6 +216,34 @@ export function registerSidecarTools(server: McpServer): void {
           layerCount,
           bomCsv,
           pickPlaceCsv,
+        });
+        return jsonResult(snapshot);
+      } catch (err) {
+        return jsonResult(
+          { ok: false, message: err instanceof Error ? err.message : String(err) },
+          true,
+        );
+      }
+    },
+  );
+
+  // 16. sidecar_import_placement_context
+  server.registerTool(
+    'sidecar_import_placement_context',
+    {
+      description:
+        'Convert a raw easyeda_pcb_placement_context JSON output from oaslananka v1.30.2 into a normalized BoardSnapshot with exact primitiveId and bounds.',
+      inputSchema: {
+        placementContext: z.record(z.unknown()),
+        boardName: z.string().optional(),
+        layerCount: z.union([z.literal(2), z.literal(4)]).optional(),
+      },
+    },
+    async ({ placementContext, boardName, layerCount }) => {
+      try {
+        const snapshot = parsePlacementContextToSnapshot(placementContext, {
+          boardName,
+          layerCount,
         });
         return jsonResult(snapshot);
       } catch (err) {

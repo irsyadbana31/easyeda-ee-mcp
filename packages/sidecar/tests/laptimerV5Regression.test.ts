@@ -9,6 +9,7 @@ import {
   executeBatchIdempotent,
   mergeAndSimulatePatches,
   parseEasyEdaCsvToSnapshot,
+  parsePlacementContextToSnapshot,
   runPcbDfmLint,
   verifyEproSaveOnDisk,
   verifyJlcpcbExportDir,
@@ -62,6 +63,8 @@ function buildMinimalZip(entryNames: string[]): Buffer {
 function makeBrokenLapTimerV5Snapshot(): BoardSnapshot {
   return {
     boardUuid: '78fc020dbcdd48929950eb8d2d92b632',
+    pcbUuid: 'pcb-uuid-b',
+    schematicPageUuid: 'sch-page-b',
     boardName: 'LapTimer v5 Board B SMD',
     widthMil: 3464.6,
     heightMil: 2283.5,
@@ -90,6 +93,7 @@ function makeBrokenLapTimerV5Snapshot(): BoardSnapshot {
         widthMil: 260,
         heightMil: 220,
         role: 'ic',
+        primitiveId: 'prim-U3',
       },
       {
         ref: 'C6',
@@ -103,6 +107,7 @@ function makeBrokenLapTimerV5Snapshot(): BoardSnapshot {
         heightMil: 50,
         role: 'decoupling',
         targetIcRef: 'U3',
+        primitiveId: 'prim-C6',
       },
       {
         ref: 'R19',
@@ -117,6 +122,7 @@ function makeBrokenLapTimerV5Snapshot(): BoardSnapshot {
         heightMil: 470,
         isThroughHole: true,
         role: 'passive',
+        schematicPrimitiveId: 'sch-R19',
       },
       {
         ref: 'P2',
@@ -130,6 +136,7 @@ function makeBrokenLapTimerV5Snapshot(): BoardSnapshot {
         heightMil: 350,
         isThroughHole: true,
         role: 'connector',
+        primitiveId: 'prim-P2',
       },
       {
         ref: 'RF1',
@@ -167,6 +174,7 @@ function makeBrokenLapTimerV5Snapshot(): BoardSnapshot {
         widthMil: 80,
         heightMil: 50,
         role: 'passive',
+        primitiveId: 'prim-C4',
       },
     ],
     tracks: [
@@ -348,7 +356,45 @@ describe('Sidecar Guardrail, Parallel Patch Simulator, Journal & Disk Verifier',
     expect(sim.conflicts).toHaveLength(0);
     expect(sim.afterSummary.errorCount).toBe(0);
     expect(sim.readyForReplay).toBe(true);
-    expect(sim.compiledCalls).toHaveLength(8);
+    // 4 moves batched into 1 easyeda_pcb_place_batch + 1 swap_bom + 1 keepout + 2 tracks = 5 compiled calls
+    expect(sim.compiledCalls).toHaveLength(5);
+    expect(sim.compiledCalls[0].toolName).toBe('easyeda_pcb_place_batch');
+    expect(sim.compiledCalls[0].args.mode).toBe('apply');
+    expect(sim.compiledCalls[0].args.expectedPcbUuid).toBe('pcb-uuid-b');
+    expect((sim.compiledCalls[0].args.placements as unknown[]).length).toBe(4);
+    expect(sim.compiledCalls.some((c) => c.toolName === 'easyeda_schematic_modify_primitive')).toBe(true);
+    expect(sim.compiledCalls.some((c) => c.toolName === 'easyeda_pcb_add_region' && c.args.layer === 12)).toBe(true);
+    expect(sim.compiledCalls.some((c) => c.toolName === 'easyeda_pcb_add_track' && c.args.layer === 16 && c.args.width === 70)).toBe(true);
+  });
+
+  it('imports raw easyeda_pcb_placement_context from oaslananka v1.30.2 into BoardSnapshot', () => {
+    const snap = parsePlacementContextToSnapshot({
+      project_id: 'proj-123',
+      pcb_uuid: 'pcb-456',
+      outline: {
+        status: 'verified',
+        bounds: { min_x: 0, min_y: 0, max_x: 2283.5, max_y: 1496.1 },
+      },
+      components: [
+        {
+          primitive_id: 'e10',
+          designator: 'U9',
+          footprint_name: 'ESP32-C3-MINI-1',
+          side: 'top',
+          x: 330,
+          y: 1200,
+          rotation: 0,
+          bounds: { min_x: 70, min_y: 900, max_x: 590, max_y: 1500 },
+          pads: [{ through_hole: false }],
+        },
+      ],
+    });
+    expect(snap.boardUuid).toBe('proj-123');
+    expect(snap.pcbUuid).toBe('pcb-456');
+    expect(snap.widthMil).toBeCloseTo(2283.5);
+    expect(snap.components[0].primitiveId).toBe('e10');
+    expect(snap.components[0].widthMil).toBe(520);
+    expect(snap.components[0].heightMil).toBe(600);
   });
 
   it('resumes batch replay cleanly via IdempotencyJournal without duplicating committed steps', async () => {
