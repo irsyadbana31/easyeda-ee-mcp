@@ -241,19 +241,107 @@ async function serializeExportFile(
   return { raw };
 }
 
+function extractPageUuid(raw: unknown): string | undefined {
+  if (!raw) return undefined;
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      const id = extractPageUuid(item);
+      if (id) return id;
+    }
+    return undefined;
+  }
+  const direct =
+    safeReadState(raw, 'Uuid') ??
+    safeReadState(raw, 'DocumentUuid') ??
+    safeReadState(raw, 'PageUuid');
+  return typeof direct === 'string' && direct.length > 0 ? direct : undefined;
+}
+
+async function readCurrentDocInfo(eda: EdaRuntime) {
+  const fromSelect = eda.dmt_SelectControl?.getCurrentDocumentInfo
+    ? await eda.dmt_SelectControl.getCurrentDocumentInfo().catch(() => null)
+    : null;
+  if (fromSelect && (fromSelect.uuid || fromSelect.documentType)) return fromSelect;
+  const fromEditor = eda.dmt_EditorControl?.getCurrentDocumentInfo
+    ? await eda.dmt_EditorControl.getCurrentDocumentInfo().catch(() => null)
+    : null;
+  return fromEditor ?? fromSelect;
+}
+
+async function ensureActiveSchematicPage(
+  eda: EdaRuntime,
+): Promise<{ activated: boolean; pageUuid?: string }> {
+  const docInfo = await readCurrentDocInfo(eda);
+  if (docInfo?.documentType === 1 && docInfo.uuid) {
+    return { activated: false, pageUuid: docInfo.uuid };
+  }
+
+  let pageUuid: string | undefined;
+  if (eda.dmt_Schematic?.getCurrentSchematicPageInfo) {
+    const cur = await eda.dmt_Schematic.getCurrentSchematicPageInfo().catch(() => null);
+    pageUuid = extractPageUuid(cur);
+  }
+  if (!pageUuid && eda.dmt_Schematic?.getAllSchematicPagesInfo) {
+    const all = await eda.dmt_Schematic.getAllSchematicPagesInfo().catch(() => null);
+    pageUuid = extractPageUuid(all);
+  }
+
+  if (pageUuid && eda.dmt_EditorControl?.openDocument) {
+    await eda.dmt_EditorControl.openDocument(pageUuid);
+    return { activated: true, pageUuid };
+  }
+  return { activated: false, pageUuid };
+}
+
+async function ensureActivePcbDocument(
+  eda: EdaRuntime,
+): Promise<{ activated: boolean; pcbUuid?: string }> {
+  const docInfo = await readCurrentDocInfo(eda);
+  if (docInfo?.documentType === 3 && docInfo.uuid) {
+    return { activated: false, pcbUuid: docInfo.uuid };
+  }
+
+  let pcbUuid: string | undefined;
+  if (eda.dmt_Pcb?.getCurrentPcbInfo) {
+    const cur = await eda.dmt_Pcb.getCurrentPcbInfo().catch(() => null);
+    pcbUuid = extractPageUuid(cur);
+  }
+  if (!pcbUuid && eda.dmt_Pcb?.getAllPcbsInfo) {
+    const all = await eda.dmt_Pcb.getAllPcbsInfo().catch(() => null);
+    pcbUuid = extractPageUuid(all);
+  }
+
+  if (pcbUuid && eda.dmt_EditorControl?.openDocument) {
+    await eda.dmt_EditorControl.openDocument(pcbUuid);
+    return { activated: true, pcbUuid };
+  }
+  return { activated: false, pcbUuid };
+}
+
 export async function getEditorStatus(eda: EdaRuntime) {
   const version = eda.sys_Environment?.getEditorCurrentVersion
     ? await eda.sys_Environment.getEditorCurrentVersion()
     : undefined;
-  const docInfo = eda.dmt_SelectControl?.getCurrentDocumentInfo
-    ? await eda.dmt_SelectControl.getCurrentDocumentInfo()
-    : null;
+  const docInfo = await readCurrentDocInfo(eda);
+  let projectName = docInfo?.projectName;
+  if (!projectName && eda.dmt_Project?.getCurrentProjectInfo) {
+    const proj = await eda.dmt_Project.getCurrentProjectInfo().catch(() => null);
+    projectName = proj?.name;
+  }
+
+  const documentType = mapDocumentType(docInfo?.documentType);
+  let availableSchematicPages: number | undefined;
+  if (documentType === 'none' && eda.dmt_Schematic?.getAllSchematicPagesInfo) {
+    const pages = await eda.dmt_Schematic.getAllSchematicPagesInfo().catch(() => null);
+    if (Array.isArray(pages)) availableSchematicPages = pages.length;
+  }
 
   return {
     easyedaVersion: version,
-    projectName: docInfo?.projectName,
-    documentType: mapDocumentType(docInfo?.documentType),
+    projectName,
+    documentType,
     documentUuid: docInfo?.uuid,
+    ...(availableSchematicPages !== undefined ? { availableSchematicPages } : {}),
   };
 }
 
@@ -268,6 +356,7 @@ export async function handleBridgeRequest(
     }
 
     case 'schematic.read_snapshot': {
+      await ensureActiveSchematicPage(eda);
       const rawComps = eda.sch_PrimitiveComponent?.getAll
         ? await eda.sch_PrimitiveComponent.getAll()
         : [];
@@ -410,6 +499,8 @@ export async function handleBridgeRequest(
         throw new Error('EasyEDA schematic component or library API unavailable');
       }
 
+      await ensureActiveSchematicPage(eda);
+
       if (clearExisting) {
         const delAll = async (
           api: { getAll?(): Promise<unknown[]>; delete?(ids: string[]): Promise<unknown> } | undefined,
@@ -449,9 +540,14 @@ export async function handleBridgeRequest(
         }
       };
 
+      const libCache = new Map<string, Awaited<ReturnType<typeof libSearch>>>();
       const resolveDevice = async (comp: PlacedComponent) => {
         const query = comp.lcsc ?? comp.value;
-        const results = await libSearch(query, undefined, undefined, undefined, 10);
+        let results = libCache.get(query);
+        if (!results) {
+          results = await libSearch(query, undefined, undefined, undefined, 10);
+          if (results) libCache.set(query, results);
+        }
         if (!results || results.length === 0) return null;
         return comp.lcsc
           ? results.find(
@@ -884,6 +980,7 @@ export async function handleBridgeRequest(
     }
 
     case 'erc.run': {
+      await ensureActiveSchematicPage(eda);
       const status = await getEditorStatus(eda);
       if (status.documentType === 'pcb') {
         return {
@@ -902,7 +999,11 @@ export async function handleBridgeRequest(
     }
 
     case 'drc.run': {
-      const status = await getEditorStatus(eda);
+      let status = await getEditorStatus(eda);
+      if (status.documentType === 'none') {
+        await ensureActivePcbDocument(eda);
+        status = await getEditorStatus(eda);
+      }
       if (status.documentType === 'schematic') {
         return {
           ok: false,
@@ -942,6 +1043,11 @@ export async function handleBridgeRequest(
 
     case 'export.fab': {
       const format = String(params?.format ?? 'gerber');
+      if (format === 'bom' || format === 'netlist' || format === 'pdf') {
+        await ensureActiveSchematicPage(eda);
+      } else if (format === 'gerber') {
+        await ensureActivePcbDocument(eda);
+      }
       if (format === 'bom') {
         if (eda.sch_ManufactureData?.getBomFile) {
           try {

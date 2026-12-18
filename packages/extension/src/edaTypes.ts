@@ -57,14 +57,22 @@ export interface EdaRuntime {
   dmt_SelectControl?: {
     getCurrentDocumentInfo?(): Promise<EdaDocumentInfo | null>;
   };
+  dmt_EditorControl?: {
+    openDocument?(uuid: string): Promise<unknown>;
+    getCurrentDocumentInfo?(): Promise<EdaDocumentInfo | null>;
+  };
   dmt_Project?: {
     getCurrentProjectInfo?(): Promise<{ uuid?: string; name?: string } | null>;
   };
   dmt_Schematic?: {
     save?(): Promise<boolean>;
+    getAllSchematicPagesInfo?(): Promise<unknown>;
+    getCurrentSchematicPageInfo?(): Promise<unknown>;
   };
   dmt_Pcb?: {
     save?(): Promise<boolean>;
+    getAllPcbsInfo?(): Promise<unknown>;
+    getCurrentPcbInfo?(): Promise<unknown>;
   };
   lib_Device?: {
     search?(

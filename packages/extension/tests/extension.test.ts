@@ -700,4 +700,92 @@ describe('EasyEDA Pro V4 Extension & Full E2E Chain', () => {
       Object.assign(g, prev);
     }
   });
+
+  it('auto-activates schematic page via DMT_Schematic + DMT_EditorControl.openDocument when connected from Home', async () => {
+    const g = globalThis as Record<string, unknown>;
+    const prev = {
+      SYS_Environment: g.SYS_Environment,
+      DMT_SelectControl: g.DMT_SelectControl,
+      DMT_EditorControl: g.DMT_EditorControl,
+      DMT_Schematic: g.DMT_Schematic,
+      SCH_Document: g.SCH_Document,
+      SCH_PrimitiveComponent: g.SCH_PrimitiveComponent,
+      SCH_PrimitiveWire: g.SCH_PrimitiveWire,
+      SCH_PrimitiveText: g.SCH_PrimitiveText,
+    };
+
+    let activePageUuid: string | null = null;
+    try {
+      g.SYS_Environment = { getEditorCurrentVersion: () => '4.1.128' };
+      g.DMT_SelectControl = {
+        getCurrentDocumentInfo: async () =>
+          activePageUuid
+            ? { documentType: 1, uuid: activePageUuid, projectName: 'LapTimer-Board-A' }
+            : null,
+      };
+      g.DMT_Schematic = {
+        getAllSchematicPagesInfo: async () => [{ uuid: 'sch-page-a1', name: 'P1' }],
+      };
+      g.SCH_Document = class {
+        static async save() {
+          return true;
+        }
+      };
+      g.DMT_EditorControl = {
+        openDocument: async (uuid: string) => {
+          activePageUuid = uuid;
+          return true;
+        },
+      };
+      g.SCH_PrimitiveComponent = {
+        getAll: async () => {
+          if (!activePageUuid) {
+            throw new Error(
+              '请先调用 dmt_EditorControl.openDocument(<原理图图页 uuid>) 激活目标图页（uuid 取自 dmt_Schematic.getAllSchematicPagesInfo()）后重试',
+            );
+          }
+          return [
+            {
+              getState_PrimitiveId: () => 'comp-u1',
+              getState_Designator: () => 'U1',
+              getState_Name: () => 'TP4056',
+              getState_X: () => 200,
+              getState_Y: () => 300,
+            },
+          ];
+        },
+        getAllPinsByPrimitiveId: async () => [
+          {
+            getState_PrimitiveId: () => 'pin-1',
+            getState_PinNumber: () => '1',
+            getState_PinName: () => 'TEMP',
+            getState_X: () => 180,
+            getState_Y: () => 300,
+          },
+        ],
+      };
+      g.SCH_PrimitiveWire = { getAll: async () => [] };
+      g.SCH_PrimitiveText = { getAll: async () => [] };
+
+      const eda = resolveEdaRuntime();
+      const statusBefore = await handleBridgeRequest(eda, 'status.get') as {
+        documentType: string;
+        availableSchematicPages?: number;
+      };
+      expect(statusBefore.documentType).toBe('none');
+      expect(statusBefore.availableSchematicPages).toBe(1);
+
+      const snap = (await handleBridgeRequest(eda, 'schematic.read_snapshot')) as {
+        componentCount: number;
+      };
+      expect(activePageUuid).toBe('sch-page-a1');
+      expect(snap.componentCount).toBe(1);
+
+      // Merged dmt_Schematic + SCH_Document keeps save() working too
+      const saveRes = (await handleBridgeRequest(eda, 'document.save')) as { saved: boolean };
+      expect(saveRes.saved).toBe(true);
+    } finally {
+      Object.assign(g, prev);
+    }
+  });
 });

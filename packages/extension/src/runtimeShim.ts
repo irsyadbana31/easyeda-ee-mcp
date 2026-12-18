@@ -30,6 +30,39 @@ function mapToastType(type?: string): string {
   return type ?? 'info';
 }
 
+function pickMerged<T extends Record<string, unknown>>(
+  roots: unknown[],
+  ...names: string[]
+): T | undefined {
+  const merged: Record<string, unknown> = {};
+  let found = false;
+  for (const name of names) {
+    for (const root of roots) {
+      if (!root || typeof root !== 'object') continue;
+      const val = (root as Record<string, unknown>)[name];
+      if (val && (typeof val === 'object' || typeof val === 'function')) {
+        found = true;
+        const src = val as Record<string, unknown>;
+        for (const key of Object.keys(src)) {
+          if (merged[key] === undefined && src[key] !== undefined) {
+            merged[key] = typeof src[key] === 'function' ? (src[key] as Function).bind(val) : src[key];
+          }
+        }
+        // Copy static prototype/class methods when val is a class/function
+        if (typeof val === 'function') {
+          for (const key of Object.getOwnPropertyNames(val)) {
+            if (key === 'length' || key === 'name' || key === 'prototype') continue;
+            if (merged[key] === undefined && typeof src[key] === 'function') {
+              merged[key] = (src[key] as Function).bind(val);
+            }
+          }
+        }
+      }
+    }
+  }
+  return found ? (merged as T) : undefined;
+}
+
 /**
  * Resolve EasyEDA Pro runtime APIs across both `eda.<camelCase>` and
  * EasyEDA Pro 4.1.128 uppercase globals (`SYS_WebSocket`, `SCH_PrimitiveComponent`, etc.).
@@ -59,14 +92,14 @@ export function resolveEdaRuntime(explicitEda?: EdaRuntime): EdaRuntime {
           }
         : undefined;
 
-  const schDoc = pickObj<{ save?(): Promise<boolean> }>(
+  const schDoc = pickMerged<NonNullable<EdaRuntime['dmt_Schematic']>>(
     roots,
     'dmt_Schematic',
     'DMT_Schematic',
     'sch_Document',
     'SCH_Document',
   );
-  const pcbDoc = pickObj<{ save?(): Promise<boolean> }>(
+  const pcbDoc = pickMerged<NonNullable<EdaRuntime['dmt_Pcb']>>(
     roots,
     'dmt_Pcb',
     'DMT_Pcb',
@@ -103,6 +136,7 @@ export function resolveEdaRuntime(explicitEda?: EdaRuntime): EdaRuntime {
     sys_Message: sysMessage,
     sys_WebSocket: pickObj(roots, 'sys_WebSocket', 'SYS_WebSocket'),
     dmt_SelectControl: pickObj(roots, 'dmt_SelectControl', 'DMT_SelectControl'),
+    dmt_EditorControl: pickObj(roots, 'dmt_EditorControl', 'DMT_EditorControl'),
     dmt_Project: dmtProject,
     dmt_Schematic: schDoc,
     dmt_Pcb: pcbDoc,

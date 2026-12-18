@@ -303,10 +303,19 @@ export class ExtensionBridgeClient {
   disconnect(): void {
     this.connected = false;
     if (this.socket) {
-      this.socket.close();
+      try {
+        this.socket.close();
+      } catch {
+        // ignore
+      }
       this.socket = null;
-    } else if (this.eda.sys_WebSocket?.close) {
-      this.eda.sys_WebSocket.close(this.wsId);
+    }
+    if (this.eda.sys_WebSocket?.close) {
+      try {
+        this.eda.sys_WebSocket.close(this.wsId);
+      } catch {
+        // ignore
+      }
     }
   }
 }

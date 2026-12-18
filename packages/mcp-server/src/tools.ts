@@ -135,7 +135,15 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
       inputSchema: {},
     },
     async () => {
-      const status = bridge.getStatus();
+      let status = bridge.getStatus();
+      if (status.connected) {
+        try {
+          const live = (await bridge.request('status.get', undefined, 250)) as Record<string, unknown>;
+          status = { ...status, ...live };
+        } catch {
+          // Fall back to cached hello sessionInfo if extension/mock does not reply to status.get
+        }
+      }
       return jsonResult({
         ...status,
         hint: status.connected
@@ -287,7 +295,7 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
     },
     async () => {
       try {
-        const result = await bridge.request('schematic.read_snapshot');
+        const result = await bridge.request('schematic.read_snapshot', undefined, 30_000);
         return jsonResult(result);
       } catch (err) {
         return formatErrorResult(err);
@@ -333,11 +341,15 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
           );
         }
 
-        const remoteResult = (await bridge.request('schematic.apply_layout', {
-          blueprint,
-          layout,
-          clearExisting: clearExisting ?? false,
-        })) as { unresolvedComponents?: string[]; [key: string]: unknown };
+        const remoteResult = (await bridge.request(
+          'schematic.apply_layout',
+          {
+            blueprint,
+            layout,
+            clearExisting: clearExisting ?? false,
+          },
+          60_000,
+        )) as { unresolvedComponents?: string[]; [key: string]: unknown };
 
         const unresolved = remoteResult?.unresolvedComponents ?? [];
         if (unresolved.length > 0) {
@@ -425,6 +437,7 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
         const result = await bridge.request(
           methodMap[action],
           action === 'export_fab' ? { format: format ?? 'gerber' } : undefined,
+          action === 'export_fab' ? 60_000 : 30_000,
         );
         return jsonResult(result);
       } catch (err) {
@@ -449,7 +462,7 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
       try {
         const targetSnapshot = snapshot
           ? (snapshot as LiveSchematicSnapshot)
-          : ((await bridge.request('schematic.read_snapshot')) as LiveSchematicSnapshot);
+          : ((await bridge.request('schematic.read_snapshot', undefined, 30_000)) as LiveSchematicSnapshot);
         const report = auditLiveSchematic(targetSnapshot, {
           paper,
           maxStubSoupRatio,

@@ -212,6 +212,7 @@ export class EasyEdaBridgeServer {
   async request<T = unknown>(
     method: BridgeMethod,
     params?: Record<string, unknown>,
+    timeoutMs?: number,
   ): Promise<T> {
     const client = this.activeClient;
     if (!client || client.readyState !== WebSocket.OPEN) {
@@ -221,6 +222,7 @@ export class EasyEdaBridgeServer {
       );
     }
 
+    const effectiveTimeout = timeoutMs ?? this.requestTimeoutMs;
     const id = randomUUID();
     const payload: BridgeRequest = {
       type: 'request',
@@ -235,10 +237,10 @@ export class EasyEdaBridgeServer {
         reject(
           new BridgeError(
             'BRIDGE_TIMEOUT',
-            `EasyEDA bridge request "${method}" timed out after ${this.requestTimeoutMs}ms`,
+            `EasyEDA bridge request "${method}" timed out after ${effectiveTimeout}ms`,
           ),
         );
-      }, this.requestTimeoutMs);
+      }, effectiveTimeout);
 
       this.pending.set(id, {
         resolve: resolve as (value: unknown) => void,
