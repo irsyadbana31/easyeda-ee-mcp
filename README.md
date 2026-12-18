@@ -49,9 +49,9 @@ All 6 sidecar tools run **without touching the EasyEDA bridge**:
 
 | # | Tool | Mode | Description |
 | :--- | :--- | :--- | :--- |
-| 11 | `sidecar_import_placement_context` | Offline | Convert raw `easyeda_pcb_placement_context` JSON (`oaslananka v1.30.2`) into a normalized `BoardSnapshot`. |
+| 11 | `sidecar_import_placement_context` | Offline | Convert raw `easyeda_pcb_placement_context` JSON (`oaslananka v1.30.2`) into a normalized `BoardSnapshot` (optionally merging `bomCsvPath` / `pickPlaceCsvPath`). |
 | 12 | `sidecar_parse_jlcpcb_csvs` | Offline | Parse exported EasyEDA BOM CSV + Pick-and-Place CSV on disk into a `BoardSnapshot`. |
-| 13 | `sidecar_audit_snapshot` | Offline / LCSC HTTP | Offline PCB DFM/EMC lint (courtyard overlap, `90°` trace bends, `0.5 oz` inner-layer trace width, `>160 mil` decoupling cap distance, via-in-pad, `250 mil` lateral antenna keepout) + BOM value-vs-MPN mismatch & optional live LCSC stock check (`checkLiveStock=true`). |
+| 13 | `sidecar_audit_snapshot` | Offline / LCSC HTTP | Offline PCB DFM/EMC lint (courtyard overlap, `90°` trace bends, `0.5 oz` inner-layer trace width, `>160 mil` decoupling cap distance, via-in-pad, `250 mil` lateral antenna keepout) + BOM value-vs-MPN mismatch & optional fail-closed live LCSC stock check (`checkLiveStock=true`, `strictLiveStock=true`). |
 | 14 | `sidecar_merge_and_simulate_patches` | Offline | Merge parallel `PatchPlan`s from specialist agents, detect inter-agent conflicts, simulate result in RAM, re-run linter, and compile ordered `oaslananka v1.30.2` tool calls. |
 | 15 | `sidecar_journal_manage` | Offline | Crash-safe JSONL idempotency journal (`status`, `is_committed`, `record_commit`, `record_fail`) for resumable serial replay. |
 | 16 | `sidecar_verify_disk_artifacts` | Offline | Verify physical `.epro` saves (ZIP magic, size, mtime, SHA-256 delta) or 2L/4L JLCPCB export directories (`GTL/G1/G2/GBL/GTS/GBS/GKO/DRL` + non-empty BOM/CPL CSVs). |
@@ -62,7 +62,7 @@ All 6 sidecar tools run **without touching the EasyEDA bridge**:
 npm install
 npm run build
 npm run typecheck
-npm test              # Runs 6 test suites / 31 Vitest tests
+npm test              # Runs 7 test suites / 39 Vitest tests
 npm run demo:svg      # Generates EE-style SVG preview
 npm run demo:verify   # Runs ERC + EE assertions on ESP32-S3 demo
 npm run pack:eext     # Builds packages/extension/dist/easyeda-ee-mcp-bridge.eext
@@ -121,7 +121,8 @@ For generic MCP clients (Claude Desktop, Cursor, VS Code, Codex, or manual `mcp_
       "args": ["/absolute/path/to/easyeda-ee-mcp/packages/mcp-server/dist/cli.js"],
       "env": {
         "EASYEDA_EE_WS_HOST": "127.0.0.1",
-        "EASYEDA_EE_WS_PORT": "0"
+        "EASYEDA_EE_WS_PORT": "0",
+        "EASYEDA_EE_WS_TOKEN": "optional-shared-secret"
       }
     }
   }

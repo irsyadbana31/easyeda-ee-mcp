@@ -13,6 +13,14 @@ export const ComponentRoleSchema = z.enum([
 ]);
 export type ComponentRole = z.infer<typeof ComponentRoleSchema>;
 
+export const ComponentBoundsMilSchema = z.object({
+  minX: z.number(),
+  minY: z.number(),
+  maxX: z.number(),
+  maxY: z.number(),
+});
+export type ComponentBoundsMil = z.infer<typeof ComponentBoundsMilSchema>;
+
 export const PcbComponentSnapshotSchema = z.object({
   ref: z.string().min(1),
   value: z.string().min(1),
@@ -25,6 +33,7 @@ export const PcbComponentSnapshotSchema = z.object({
   rotationDeg: z.number().default(0),
   widthMil: z.number().positive(),
   heightMil: z.number().positive(),
+  boundsMil: ComponentBoundsMilSchema.optional(),
   isThroughHole: z.boolean().optional(),
   dnp: z.boolean().optional(),
   role: ComponentRoleSchema.optional(),
@@ -89,6 +98,8 @@ export const BoardSnapshotSchema = z.object({
   boardName: z.string().min(1),
   widthMil: z.number().positive(),
   heightMil: z.number().positive(),
+  originXMil: z.number().optional(),
+  originYMil: z.number().optional(),
   layerCount: z.union([z.literal(2), z.literal(4)]),
   components: z.array(PcbComponentSnapshotSchema),
   tracks: z.array(PcbTrackSnapshotSchema),
@@ -119,6 +130,7 @@ export const PatchOperationSchema = z.discriminatedUnion('op', [
   z.object({
     op: z.literal('replace_track'),
     trackId: z.string().optional(),
+    deletePrimitiveIds: z.array(z.string().min(1)).optional(),
     net: z.string().min(1),
     netClass: NetClassSchema.optional(),
     layer: PcbLayerSchema,

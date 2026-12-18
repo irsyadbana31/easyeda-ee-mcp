@@ -115,8 +115,8 @@ export function verifyJlcpcbExportDir(
 
   const files = readdirSync(dirPath);
   const gerberFile = files.find((f) => /gerber.*\.zip$/i.test(f)) ?? files.find((f) => /\.zip$/i.test(f));
-  const bomFile = files.find((f) => /bom.*\.(csv|tsv)$/i.test(f));
-  const pnpFile = files.find((f) => /(pick[_-]?place|cpl).*\.(csv|tsv)$/i.test(f));
+  const bomFile = files.find((f) => /(^|[_-])bom.*\.(csv|tsv)$/i.test(f) || /bom.*\.(csv|tsv)$/i.test(f));
+  const pnpFile = files.find((f) => /((^|[_-])(pnp|cpl|pos)|pick[_-]?place).*\.(csv|tsv)$/i.test(f));
 
   let gerberEntries: string[] = [];
   if (!gerberFile) {

@@ -14,6 +14,7 @@ export type BridgeMethod =
 export interface BridgeHelloMessage {
   type: 'hello';
   extensionVersion: string;
+  authToken?: string;
   easyedaVersion?: string;
   projectName?: string;
   documentType?: 'schematic' | 'pcb' | 'none';

@@ -19,6 +19,7 @@ export interface ExtensionBridgeClientOptions {
   eda: EdaRuntime;
   url?: string;
   extensionVersion?: string;
+  authToken?: string;
   createWebSocket?: (url: string) => MinimalWebSocket;
 }
 
@@ -26,6 +27,7 @@ export class ExtensionBridgeClient {
   private readonly eda: EdaRuntime;
   private readonly url: string;
   private readonly extensionVersion: string;
+  private readonly authToken?: string;
   private readonly createWebSocket?: (url: string) => MinimalWebSocket;
   private readonly wsId = 'easyeda-ee-mcp-bridge';
   private socket: MinimalWebSocket | null = null;
@@ -35,6 +37,7 @@ export class ExtensionBridgeClient {
     this.eda = options.eda;
     this.url = options.url ?? `ws://${DEFAULT_WS_HOST}:${DEFAULT_WS_PORT}`;
     this.extensionVersion = options.extensionVersion ?? '0.1.0';
+    this.authToken = options.authToken;
     this.createWebSocket = options.createWebSocket;
   }
 
@@ -47,6 +50,7 @@ export class ExtensionBridgeClient {
     const hello: BridgeHelloMessage = {
       type: 'hello',
       extensionVersion: this.extensionVersion,
+      ...(this.authToken ? { authToken: this.authToken } : {}),
       easyedaVersion: status.easyedaVersion,
       projectName: status.projectName,
       documentType: status.documentType,

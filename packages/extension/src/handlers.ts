@@ -16,6 +16,30 @@ function ptKey(x: number, y: number): string {
   return `${x},${y}`;
 }
 
+function summarizeCheckResult(result: unknown): {
+  ok: boolean;
+  violationCount: number;
+} {
+  if (result === false) return { ok: false, violationCount: 1 };
+  if (Array.isArray(result)) {
+    return { ok: result.length === 0, violationCount: result.length };
+  }
+  if (result && typeof result === 'object') {
+    const obj = result as Record<string, unknown>;
+    if (obj.passed === false) {
+      const count = typeof obj.errorCount === 'number' ? obj.errorCount : 1;
+      return { ok: false, violationCount: count };
+    }
+    if (typeof obj.errorCount === 'number' && obj.errorCount > 0) {
+      return { ok: false, violationCount: obj.errorCount };
+    }
+    if (Array.isArray(obj.errors) && obj.errors.length > 0) {
+      return { ok: false, violationCount: obj.errors.length };
+    }
+  }
+  return { ok: true, violationCount: 0 };
+}
+
 export async function getEditorStatus(eda: EdaRuntime) {
   const version = eda.sys_Environment?.getEditorCurrentVersion
     ? await eda.sys_Environment.getEditorCurrentVersion()
@@ -84,6 +108,7 @@ export async function handleBridgeRequest(
       let placedWires = 0;
       let placedPowerFlags = 0;
       let placedNetLabels = 0;
+      let netLabelMode: 'net_port' | 'text_fallback' = 'net_port';
       const unresolvedComponents: string[] = [];
 
       // Map planned tipPoint "x,y" -> actual readback pin coordinate
@@ -91,13 +116,24 @@ export async function handleBridgeRequest(
 
       for (const comp of layout.components) {
         const query = comp.lcsc ?? comp.value;
-        const results = await libSearch(query, undefined, undefined, undefined, 5);
+        const results = await libSearch(query, undefined, undefined, undefined, 10);
         if (!results || results.length === 0) {
           unresolvedComponents.push(comp.ref);
           continue;
         }
 
-        const device = results[0];
+        const device = comp.lcsc
+          ? results.find(
+              (r) =>
+                r.supplierId?.trim().toUpperCase() === comp.lcsc!.trim().toUpperCase() ||
+                r.name?.trim().toUpperCase() === comp.lcsc!.trim().toUpperCase(),
+            )
+          : results[0];
+
+        if (!device) {
+          unresolvedComponents.push(comp.ref);
+          continue;
+        }
         const rotation = comp.orientation === 'vertical' ? 90 : 0;
         const created = await schComp.create(
           { libraryUuid: device.libraryUuid, uuid: device.uuid },
@@ -181,8 +217,15 @@ export async function handleBridgeRequest(
         }
       }
 
-      // Place Net Labels
-      if (eda.sch_PrimitiveText?.create) {
+      // Place Net Labels (prefer electrical sch_PrimitiveNetPort over passive text)
+      if (eda.sch_PrimitiveNetPort?.create) {
+        for (const nl of layout.netLabels) {
+          const pt = resolvePoint(nl.x, nl.y);
+          await eda.sch_PrimitiveNetPort.create('BIDIRECTIONAL', nl.net, pt.x, pt.y, 0);
+          placedNetLabels++;
+        }
+      } else if (eda.sch_PrimitiveText?.create) {
+        netLabelMode = 'text_fallback';
         for (const nl of layout.netLabels) {
           const pt = resolvePoint(nl.x, nl.y);
           await eda.sch_PrimitiveText.create(pt.x, pt.y - 4, nl.net, 0);
@@ -197,6 +240,7 @@ export async function handleBridgeRequest(
         placedWires,
         placedPowerFlags,
         placedNetLabels,
+        netLabelMode,
         unresolvedComponents,
       };
     }
@@ -216,7 +260,7 @@ export async function handleBridgeRequest(
         throw new Error('EasyEDA sch_Drc.check API unavailable');
       }
       const result = await eda.sch_Drc.check(false, false);
-      return { ok: true, result };
+      return { ...summarizeCheckResult(result), result };
     }
 
     case 'drc.run': {
@@ -224,7 +268,7 @@ export async function handleBridgeRequest(
         throw new Error('EasyEDA pcb_Drc.check API unavailable');
       }
       const result = await eda.pcb_Drc.check(false, false);
-      return { ok: true, result };
+      return { ...summarizeCheckResult(result), result };
     }
 
     case 'document.save': {

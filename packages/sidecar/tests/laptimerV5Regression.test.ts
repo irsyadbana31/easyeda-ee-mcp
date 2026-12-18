@@ -356,13 +356,14 @@ describe('Sidecar Guardrail, Parallel Patch Simulator, Journal & Disk Verifier',
     expect(sim.conflicts).toHaveLength(0);
     expect(sim.afterSummary.errorCount).toBe(0);
     expect(sim.readyForReplay).toBe(true);
-    // 4 moves batched into 1 easyeda_pcb_place_batch + 1 swap_bom + 1 keepout + 2 tracks = 5 compiled calls
-    expect(sim.compiledCalls).toHaveLength(5);
+    // 4 moves batched into 1 easyeda_pcb_place_batch + 1 swap_bom + 1 keepout + 2*(delete+add_track) = 7 compiled calls
+    expect(sim.compiledCalls).toHaveLength(7);
     expect(sim.compiledCalls[0].toolName).toBe('easyeda_pcb_place_batch');
     expect(sim.compiledCalls[0].args.mode).toBe('apply');
-    expect(sim.compiledCalls[0].args.expectedPcbUuid).toBe('pcb-uuid-b');
+    expect(sim.compiledCalls[0].args).not.toHaveProperty('expectedPcbUuid');
     expect((sim.compiledCalls[0].args.placements as unknown[]).length).toBe(4);
     expect(sim.compiledCalls.some((c) => c.toolName === 'easyeda_schematic_modify_primitive')).toBe(true);
+    expect(sim.compiledCalls.some((c) => c.toolName === 'easyeda_pcb_delete_component')).toBe(true);
     expect(sim.compiledCalls.some((c) => c.toolName === 'easyeda_pcb_add_region' && c.args.layer === 12)).toBe(true);
     expect(sim.compiledCalls.some((c) => c.toolName === 'easyeda_pcb_add_track' && c.args.layer === 16 && c.args.width === 70)).toBe(true);
   });

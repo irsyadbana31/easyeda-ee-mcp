@@ -11,7 +11,9 @@ async function main() {
     10,
   );
 
-  const bridge = new EasyEdaBridgeServer({ host, port });
+  const authToken = process.env.EASYEDA_EE_WS_TOKEN || undefined;
+
+  const bridge = new EasyEdaBridgeServer({ host, port, authToken });
   const bound = await bridge.start();
   console.error(
     `[easyeda-ee-mcp] WebSocket bridge listening on ws://${bound.host}:${bound.port}`,

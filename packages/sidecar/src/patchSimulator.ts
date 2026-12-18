@@ -1,9 +1,8 @@
 import type { VerificationDiagnostic } from '@easyeda-ee-mcp/shared';
-import { auditBomAndStock } from './bomLcscAuditor.js';
+import { auditBomAndStock, type LcscFetcher } from './bomLcscAuditor.js';
 import { runPcbDfmLint } from './pcbDfmLinter.js';
 import type {
   BoardSnapshot,
-  PatchOperation,
   PatchPlan,
   PcbLayer,
 } from './snapshotTypes.js';
@@ -12,7 +11,8 @@ export interface PatchConflict {
   code:
     | 'CONFLICT_COMPONENT_MOVE'
     | 'CONFLICT_BOM_SWAP'
-    | 'CONFLICT_TRACK_REPLACE';
+    | 'CONFLICT_TRACK_REPLACE'
+    | 'DISALLOWED_RAW_TOOL';
   target: string;
   agents: string[];
   message: string;
@@ -32,6 +32,8 @@ export interface SimulationResult {
   beforeSummary: { errorCount: number; warningCount: number };
   afterSummary: { errorCount: number; warningCount: number };
   afterDiagnostics: VerificationDiagnostic[];
+  unresolvedPlaceholders: string[];
+  liveStockVerified: boolean;
   readyForReplay: boolean;
   compiledCalls: CompiledOaslanankaCall[];
   simulatedSnapshot: BoardSnapshot;
@@ -45,13 +47,30 @@ function layerToNumber(layer: PcbLayer | string): number {
   return 1;
 }
 
+function collectPlaceholders(value: unknown, out: Set<string>): void {
+  if (typeof value === 'string') {
+    const matches = value.match(/<RESOLVE_[^>]+>/g);
+    if (matches) {
+      for (const m of matches) out.add(m);
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectPlaceholders(item, out);
+    return;
+  }
+  if (value && typeof value === 'object') {
+    for (const v of Object.values(value as Record<string, unknown>)) {
+      collectPlaceholders(v, out);
+    }
+  }
+}
+
 function compileOperations(
   snapshot: BoardSnapshot,
   plans: PatchPlan[],
 ): CompiledOaslanankaCall[] {
   const compiledCalls: CompiledOaslanankaCall[] = [];
-  const pcbUuid = snapshot.pcbUuid;
-  const schematicPageUuid = snapshot.schematicPageUuid;
 
   const primIdByRef = new Map<string, string>();
   const schIdByRef = new Map<string, string>();
@@ -94,7 +113,6 @@ function compileOperations(
               yMil: op.yMil,
               ...(op.rotationDeg !== undefined ? { rotationDeg: op.rotationDeg } : {}),
               confirmWrite: true,
-              ...(pcbUuid ? { expectedPcbUuid: pcbUuid } : {}),
             },
             reason: `${op.reason} (resolve primitiveId from easyeda_pcb_placement_context)`,
           });
@@ -115,8 +133,8 @@ function compileOperations(
               'Supplier Part': op.newLcsc,
               ...(op.newMpn ? { 'Manufacturer Part': op.newMpn } : {}),
             },
+            projectId: snapshot.boardUuid,
             confirmWrite: true,
-            ...(schematicPageUuid ? { expectedSchematicPageUuid: schematicPageUuid } : {}),
           },
           reason: op.reason,
         });
@@ -124,6 +142,22 @@ function compileOperations(
       }
 
       if (op.op === 'replace_track') {
+        const deleteIds =
+          op.deletePrimitiveIds && op.deletePrimitiveIds.length > 0
+            ? op.deletePrimitiveIds
+            : [op.trackId ?? `<RESOLVE_TRACK_PRIMITIVE_ID:${op.net}>`];
+
+        compiledCalls.push({
+          stepIndex: stepIndex++,
+          stepKey: `del_track:${op.trackId ?? op.net}:${stepIndex}`,
+          toolName: 'easyeda_pcb_delete_component',
+          args: {
+            primitiveIds: deleteIds,
+            confirmWrite: true,
+          },
+          reason: `Delete old track before replacement (${op.reason})`,
+        });
+
         compiledCalls.push({
           stepIndex: stepIndex++,
           stepKey: `track:${op.trackId ?? op.net}:${stepIndex}`,
@@ -134,7 +168,6 @@ function compileOperations(
             width: op.widthMil,
             netName: op.net,
             confirmWrite: true,
-            ...(pcbUuid ? { expectedPcbUuid: pcbUuid } : {}),
           },
           reason: op.reason,
         });
@@ -143,23 +176,39 @@ function compileOperations(
 
       if (op.op === 'add_component') {
         addedComponentsCount++;
+        const rawDev = op.deviceItem as
+          | { libraryUuid?: unknown; uuid?: unknown }
+          | undefined;
+        const hasValidDevice =
+          rawDev &&
+          typeof rawDev.libraryUuid === 'string' &&
+          rawDev.libraryUuid.trim().length > 0 &&
+          typeof rawDev.uuid === 'string' &&
+          rawDev.uuid.trim().length > 0;
+
+        const deviceItem = hasValidDevice
+          ? op.deviceItem!
+          : {
+              libraryUuid: `<RESOLVE_LIBRARY_UUID:${op.component.lcsc ?? op.component.value}>`,
+              uuid: `<RESOLVE_DEVICE_UUID:${op.component.lcsc ?? op.component.value}>`,
+              name: op.component.value,
+              ...(op.component.lcsc ? { supplierId: op.component.lcsc } : {}),
+            };
+
         compiledCalls.push({
           stepIndex: stepIndex++,
           stepKey: `add_comp:${op.component.ref}`,
           toolName: 'easyeda_schematic_place_component',
           args: {
-            deviceItem: op.deviceItem ?? {
-              name: op.component.value,
-              supplierId: op.component.lcsc,
-            },
+            deviceItem,
             x: op.component.xMil,
             y: op.component.yMil,
             designator: op.component.ref,
             rotation: op.component.rotationDeg,
-            addIntoBom: true,
+            addIntoBom: !op.component.dnp,
             addIntoPcb: true,
+            projectId: snapshot.boardUuid,
             confirmWrite: true,
-            ...(schematicPageUuid ? { expectedSchematicPageUuid: schematicPageUuid } : {}),
           },
           reason: op.reason,
         });
@@ -191,7 +240,6 @@ function compileOperations(
               'NO_INNER_ELECTRICAL_LAYERS',
             ],
             confirmWrite: true,
-            ...(pcbUuid ? { expectedPcbUuid: pcbUuid } : {}),
           },
           reason: op.reason,
         });
@@ -199,6 +247,12 @@ function compileOperations(
       }
 
       if (op.op === 'raw_oaslananka_call') {
+        if (
+          !/^easyeda_(pcb|schematic)_/.test(op.toolName) ||
+          /delete_project/i.test(op.toolName)
+        ) {
+          continue;
+        }
         compiledCalls.push({
           stepIndex: stepIndex++,
           stepKey: `raw:${op.toolName}:${stepIndex}`,
@@ -222,7 +276,6 @@ function compileOperations(
         mode: 'apply',
         placements: chunk,
         confirmWrite: true,
-        ...(pcbUuid ? { expectedPcbUuid: pcbUuid } : {}),
       },
       reason: reasons,
     });
@@ -232,10 +285,10 @@ function compileOperations(
     compiledCalls.push({
       stepIndex: compiledCalls.length,
       stepKey: 'sync_to_pcb',
-      toolName: 'easyeda_schematic_sync_to_pcb',
+      toolName: 'easyeda_pcb_import_from_schematic',
       args: {
+        projectId: snapshot.boardUuid,
         confirmWrite: true,
-        ...(pcbUuid ? { expectedPcbUuid: pcbUuid } : {}),
       },
       reason: `Sync ${addedComponentsCount} newly added schematic component(s) to PCB`,
     });
@@ -247,6 +300,7 @@ function compileOperations(
 export async function mergeAndSimulatePatches(
   snapshot: BoardSnapshot,
   plans: PatchPlan[],
+  options: { checkLiveStock?: boolean; strictLiveStock?: boolean; fetcher?: LcscFetcher } = {},
 ): Promise<SimulationResult> {
   const beforeLint = runPcbDfmLint(snapshot);
   const beforeBom = await auditBomAndStock(snapshot, { checkLiveStock: false });
@@ -299,6 +353,18 @@ export async function mergeAndSimulatePatches(
         } else {
           trackById.set(op.trackId, { agent: plan.agentRole });
         }
+      } else if (op.op === 'raw_oaslananka_call') {
+        if (
+          !/^easyeda_(pcb|schematic)_/.test(op.toolName) ||
+          /delete_project/i.test(op.toolName)
+        ) {
+          conflicts.push({
+            code: 'DISALLOWED_RAW_TOOL',
+            target: op.toolName,
+            agents: [plan.agentRole],
+            message: `Agent "${plan.agentRole}" attempted disallowed raw tool "${op.toolName}".`,
+          });
+        }
       }
     }
   }
@@ -309,6 +375,16 @@ export async function mergeAndSimulatePatches(
       if (op.op === 'move_component') {
         const target = sim.components.find((c) => c.ref === op.ref);
         if (target) {
+          const dx = op.xMil - target.xMil;
+          const dy = op.yMil - target.yMil;
+          if (target.boundsMil) {
+            target.boundsMil = {
+              minX: target.boundsMil.minX + dx,
+              minY: target.boundsMil.minY + dy,
+              maxX: target.boundsMil.maxX + dx,
+              maxY: target.boundsMil.maxY + dy,
+            };
+          }
           target.xMil = op.xMil;
           target.yMil = op.yMil;
           if (op.rotationDeg !== undefined) target.rotationDeg = op.rotationDeg;
@@ -343,8 +419,19 @@ export async function mergeAndSimulatePatches(
   }
 
   const compiledCalls = compileOperations(snapshot, plans);
+  const placeholderSet = new Set<string>();
+  for (const call of compiledCalls) {
+    collectPlaceholders(call.args, placeholderSet);
+  }
+  const unresolvedPlaceholders = [...placeholderSet];
+
+  const checkLiveStock = options.checkLiveStock ?? false;
   const afterLint = runPcbDfmLint(sim);
-  const afterBom = await auditBomAndStock(sim, { checkLiveStock: false });
+  const afterBom = await auditBomAndStock(sim, {
+    checkLiveStock,
+    strictLiveStock: options.strictLiveStock ?? true,
+    fetcher: options.fetcher,
+  });
   const afterDiagnostics = [...afterLint, ...afterBom.diagnostics];
 
   const beforeErrors = beforeAll.filter((d) => d.severity === 'error').length;
@@ -358,7 +445,12 @@ export async function mergeAndSimulatePatches(
     beforeSummary: { errorCount: beforeErrors, warningCount: beforeWarnings },
     afterSummary: { errorCount: afterErrors, warningCount: afterWarnings },
     afterDiagnostics,
-    readyForReplay: conflicts.length === 0 && afterErrors === 0,
+    unresolvedPlaceholders,
+    liveStockVerified: checkLiveStock,
+    readyForReplay:
+      conflicts.length === 0 &&
+      afterErrors === 0 &&
+      unresolvedPlaceholders.length === 0,
     compiledCalls,
     simulatedSnapshot: sim,
   };

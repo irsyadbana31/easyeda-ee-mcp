@@ -209,4 +209,57 @@ describe('EasyEDA Pro V4 Extension & Full E2E Chain', () => {
     };
     expect(snapData.componentCount).toBe(19);
   });
+
+  it('fails closed on LCSC mismatch and reports real ERC violations', async () => {
+    const { eda, layout } = createMockEda(0, 0);
+    eda.lib_Device!.search = async (query: string) => [
+      { uuid: 'dev-wrong', libraryUuid: 'lib-1', name: 'WRONG_PART', supplierId: 'C9999999', description: query },
+    ];
+    eda.sch_Drc = {
+      check: async () => ({ passed: false, errorCount: 2, errors: ['E1', 'E2'] }),
+    };
+
+    const bridge = new EasyEdaBridgeServer({ host: '127.0.0.1', port: 0, requestTimeoutMs: 5000 });
+    const bound = await bridge.start();
+    const mcpServer = createMcpServer(bridge);
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const mcpClient = new Client({ name: 'e2e-fail-closed', version: '0.1.0' });
+    await Promise.all([mcpServer.connect(serverTransport), mcpClient.connect(clientTransport)]);
+
+    const extClient = new ExtensionBridgeClient({
+      eda,
+      url: `ws://127.0.0.1:${bound.port}`,
+      createWebSocket: (u) => new WebSocket(u) as unknown as import('../src/index.js').MinimalWebSocket,
+    });
+    await extClient.connect();
+    await new Promise((r) => setTimeout(r, 30));
+
+    cleanups.push(async () => {
+      extClient.disconnect();
+      await mcpClient.close();
+      await bridge.stop();
+    });
+
+    const applyRes = await mcpClient.callTool({
+      name: 'ee_apply_schematic',
+      arguments: { blueprint: esp32S3SensorBoard, confirmWrite: true },
+    });
+    expect(applyRes.isError).toBe(true);
+    const applyData = JSON.parse((applyRes.content as Array<{ text: string }>)[0].text) as {
+      applied: boolean;
+      reason: string;
+      unresolvedComponents: string[];
+    };
+    expect(applyData.applied).toBe(false);
+    expect(applyData.reason).toBe('UNRESOLVED_COMPONENTS');
+    expect(applyData.unresolvedComponents.length).toBeGreaterThan(0);
+
+    const ercRes = (await handleBridgeRequest(eda, 'erc.run')) as {
+      ok: boolean;
+      violationCount: number;
+    };
+    expect(ercRes.ok).toBe(false);
+    expect(ercRes.violationCount).toBe(2);
+    expect(layout.components.length).toBe(19);
+  });
 });

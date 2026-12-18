@@ -18,11 +18,7 @@ function getClient(): ExtensionBridgeClient | null {
 }
 
 export async function activate(): Promise<void> {
-  try {
-    await connect();
-  } catch {
-    // Wait silently if MCP server is not started yet
-  }
+  // Manual connect only (EE MCP Bridge -> Connect) to avoid unauthenticated auto-connect
 }
 
 export async function connect(): Promise<void> {

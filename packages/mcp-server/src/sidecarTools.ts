@@ -6,6 +6,7 @@ import {
   IdempotencyJournal,
   PatchPlanSchema,
   auditBomAndStock,
+  computeCompiledCallHash,
   computeStepHash,
   mergeAndSimulatePatches,
   parseEasyEdaCsvToSnapshot,
@@ -37,14 +38,16 @@ export function registerSidecarTools(server: McpServer): void {
       inputSchema: {
         snapshot: BoardSnapshotSchema,
         checkLiveStock: z.boolean().optional(),
+        strictLiveStock: z.boolean().optional(),
         minStock: z.number().int().positive().optional(),
       },
     },
-    async ({ snapshot, checkLiveStock, minStock }) => {
+    async ({ snapshot, checkLiveStock, strictLiveStock, minStock }) => {
       try {
         const pcbDiagnostics = runPcbDfmLint(snapshot);
         const bomResult = await auditBomAndStock(snapshot, {
           checkLiveStock: checkLiveStock ?? false,
+          strictLiveStock: strictLiveStock ?? true,
           minStock: minStock ?? 20,
         });
         const diagnostics = [...pcbDiagnostics, ...bomResult.diagnostics];
@@ -77,11 +80,14 @@ export function registerSidecarTools(server: McpServer): void {
       inputSchema: {
         snapshot: BoardSnapshotSchema,
         plans: z.array(PatchPlanSchema).min(1),
+        checkLiveStock: z.boolean().optional(),
       },
     },
-    async ({ snapshot, plans }) => {
+    async ({ snapshot, plans, checkLiveStock }) => {
       try {
-        const result = await mergeAndSimulatePatches(snapshot, plans);
+        const result = await mergeAndSimulatePatches(snapshot, plans, {
+          checkLiveStock: checkLiveStock ?? false,
+        });
         return jsonResult(result);
       } catch (err) {
         return jsonResult(
@@ -103,11 +109,13 @@ export function registerSidecarTools(server: McpServer): void {
         journalPath: z.string().min(1),
         boardUuid: z.string().min(1),
         stepKey: z.string().optional(),
+        toolName: z.string().optional(),
+        args: z.record(z.unknown()).optional(),
         payload: z.record(z.unknown()).optional(),
         detail: z.string().optional(),
       },
     },
-    async ({ action, journalPath, boardUuid, stepKey, payload, detail }) => {
+    async ({ action, journalPath, boardUuid, stepKey, toolName, args, payload, detail }) => {
       try {
         const journal = new IdempotencyJournal(journalPath);
         if (action === 'status') {
@@ -121,7 +129,9 @@ export function registerSidecarTools(server: McpServer): void {
           );
         }
 
-        const opHash = computeStepHash(boardUuid, stepKey, payload ?? {});
+        const opHash = toolName
+          ? computeCompiledCallHash(boardUuid, stepKey, toolName, args ?? {})
+          : computeStepHash(boardUuid, stepKey, payload ?? {});
         if (action === 'is_committed') {
           return jsonResult({
             stepKey,
@@ -237,13 +247,21 @@ export function registerSidecarTools(server: McpServer): void {
         placementContext: z.record(z.unknown()),
         boardName: z.string().optional(),
         layerCount: z.union([z.literal(2), z.literal(4)]).optional(),
+        bomCsvPath: z.string().min(1).optional(),
+        pickPlaceCsvPath: z.string().min(1).optional(),
       },
     },
-    async ({ placementContext, boardName, layerCount }) => {
+    async ({ placementContext, boardName, layerCount, bomCsvPath, pickPlaceCsvPath }) => {
       try {
+        const bomCsv = bomCsvPath ? readFileSync(bomCsvPath, 'utf8') : undefined;
+        const pickPlaceCsv = pickPlaceCsvPath
+          ? readFileSync(pickPlaceCsvPath, 'utf8')
+          : undefined;
         const snapshot = parsePlacementContextToSnapshot(placementContext, {
           boardName,
           layerCount,
+          bomCsv,
+          pickPlaceCsv,
         });
         return jsonResult(snapshot);
       } catch (err) {

@@ -324,10 +324,26 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
           );
         }
 
-        const remoteResult = await bridge.request('schematic.apply_layout', {
+        const remoteResult = (await bridge.request('schematic.apply_layout', {
           blueprint,
           layout,
-        });
+        })) as { unresolvedComponents?: string[]; [key: string]: unknown };
+
+        const unresolved = remoteResult?.unresolvedComponents ?? [];
+        if (unresolved.length > 0) {
+          return jsonResult(
+            {
+              applied: false,
+              reason: 'UNRESOLVED_COMPONENTS',
+              unresolvedComponents: unresolved,
+              metrics: layout.metrics,
+              verification: report.summary,
+              remoteResult,
+            },
+            true,
+          );
+        }
+
         return jsonResult({
           applied: true,
           metrics: layout.metrics,

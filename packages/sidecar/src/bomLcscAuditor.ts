@@ -1,6 +1,6 @@
 import type { VerificationDiagnostic } from '@easyeda-ee-mcp/shared';
-import { parseOhms } from '@easyeda-ee-mcp/ee-verifier';
-import type { BoardSnapshot, PcbComponentSnapshot } from './snapshotTypes.js';
+import { parseFarads, parseOhms } from '@easyeda-ee-mcp/ee-verifier';
+import type { BoardSnapshot, ComponentRole, PcbComponentSnapshot } from './snapshotTypes.js';
 
 export interface LcscPartMetadata {
   lcsc: string;
@@ -64,6 +64,42 @@ export function decodePartOhmsFromMpn(mpnOrDesc: string): number | null {
   return null;
 }
 
+/**
+ * Decode capacitance in Farads from common MLCC MPNs or part descriptions.
+ * Examples:
+ *  - "0603N332J500CT" -> 3.3e-9 (3.3nF)
+ *  - "C1206N473J101T" -> 47e-9 (47nF)
+ *  - "CC0603KRX7R9BB104" -> 100e-9 (100nF)
+ *  - "CL31B475KBHNNNE" -> 4.7e-6 (4.7uF)
+ *  - "47nF ±5% 100V NP0" -> 47e-9
+ */
+export function decodePartFaradsFromMpn(mpnOrDesc: string): number | null {
+  const s = mpnOrDesc.trim();
+  if (!s) return null;
+
+  // 1. Explicit capacitance token in description
+  const explicitMatch = /(\d+(?:\.\d+)?)\s*([pnuμµ])[fF]\b/i.exec(s);
+  if (explicitMatch) {
+    const val = Number.parseFloat(explicitMatch[1]);
+    const unit = explicitMatch[2].toLowerCase();
+    if (unit === 'p') return val * 1e-12;
+    if (unit === 'n') return val * 1e-9;
+    if (unit === 'u' || unit === 'μ' || unit === 'µ') return val * 1e-6;
+  }
+
+  // 2. Standard 3-digit EIA pF code in MLCC MPNs
+  const eiaCapMatch = /(?:N|X7R\d*[A-Z]*|X5R\d*[A-Z]*|C0G\d*[A-Z]*|NP0\d*[A-Z]*|CL\d{2}[A-Z])(\d{2})(\d)[JFKMGZ]/i.exec(s);
+  if (eiaCapMatch) {
+    const sig = Number.parseInt(eiaCapMatch[1], 10);
+    const exp = Number.parseInt(eiaCapMatch[2], 10);
+    if (sig >= 10 && exp <= 7) {
+      return sig * Math.pow(10, exp) * 1e-12;
+    }
+  }
+
+  return null;
+}
+
 export async function defaultLcscFetcher(lcsc: string): Promise<LcscPartMetadata | null> {
   try {
     const url = `https://cart.jlcpcb.com/shoppingCart/smtGood/getComponentDetail?componentCode=${encodeURIComponent(lcsc)}`;
@@ -71,32 +107,60 @@ export async function defaultLcscFetcher(lcsc: string): Promise<LcscPartMetadata
       headers: { 'User-Agent': 'easyeda-ee-mcp-sidecar/0.1.0' },
       signal: AbortSignal.timeout(6000),
     });
+    if (resp.ok) {
+      const json = (await resp.json()) as {
+        data?: {
+          componentCode?: string;
+          componentModelEn?: string;
+          describe?: string;
+          stockCount?: number;
+          componentLibraryType?: string;
+        };
+      };
+      const data = json?.data;
+      if (data) {
+        const libType =
+          data.componentLibraryType === 'base'
+            ? 'Basic'
+            : data.componentLibraryType
+              ? 'Extended'
+              : undefined;
+
+        return {
+          lcsc,
+          mpn: data.componentModelEn,
+          description: data.describe,
+          stock: typeof data.stockCount === 'number' ? data.stockCount : 0,
+          libraryType: libType,
+        };
+      }
+    }
+  } catch {
+    // Fall through to wmsc.lcsc.com fallback
+  }
+
+  try {
+    const fallbackUrl = `https://wmsc.lcsc.com/ftps/wm/product/detail?productCode=${encodeURIComponent(lcsc)}`;
+    const resp = await fetch(fallbackUrl, {
+      headers: { 'User-Agent': 'easyeda-ee-mcp-sidecar/0.1.0' },
+      signal: AbortSignal.timeout(6000),
+    });
     if (!resp.ok) return null;
     const json = (await resp.json()) as {
-      data?: {
-        componentCode?: string;
-        componentModelEn?: string;
-        describe?: string;
-        stockCount?: number;
-        componentLibraryType?: string;
+      result?: {
+        productCode?: string;
+        productModel?: string;
+        productIntroEn?: string;
+        stockNumber?: number;
       };
     };
-    const data = json?.data;
-    if (!data) return null;
-
-    const libType =
-      data.componentLibraryType === 'base'
-        ? 'Basic'
-        : data.componentLibraryType
-          ? 'Extended'
-          : undefined;
-
+    const res = json?.result;
+    if (!res) return null;
     return {
       lcsc,
-      mpn: data.componentModelEn,
-      description: data.describe,
-      stock: typeof data.stockCount === 'number' ? data.stockCount : 0,
-      libraryType: libType,
+      mpn: res.productModel,
+      description: res.productIntroEn,
+      stock: typeof res.stockNumber === 'number' ? res.stockNumber : 0,
     };
   } catch {
     return null;
@@ -105,6 +169,7 @@ export async function defaultLcscFetcher(lcsc: string): Promise<LcscPartMetadata
 
 export interface BomAuditOptions {
   checkLiveStock?: boolean;
+  strictLiveStock?: boolean;
   minStock?: number;
   fetcher?: LcscFetcher;
   concurrency?: number;
@@ -131,9 +196,21 @@ export async function auditBomAndStock(
 ): Promise<BomAuditResult> {
   const diagnostics: VerificationDiagnostic[] = [];
   const checkLive = options.checkLiveStock ?? false;
+  const strictLiveStock = options.strictLiveStock ?? true;
   const minStock = options.minStock ?? 20;
   const fetcher = options.fetcher ?? defaultLcscFetcher;
-  const concurrency = options.concurrency ?? 6;
+  const concurrency = options.concurrency ?? 3;
+
+  if (snapshot.components.length === 0) {
+    diagnostics.push({
+      code: 'BOM_EMPTY_SNAPSHOT',
+      severity: 'error',
+      category: 'erc',
+      message: 'Board snapshot contains 0 components; refusing silent pass.',
+      suggestion: 'Check BOM/PnP CSV headers or placement_context payload before auditing.',
+    });
+    return { diagnostics, basicCount: 0, extendedCount: 0 };
+  }
 
   const bomComps = snapshot.components.filter((c) => !isNonBomRole(c));
   const uniqueLcsc = new Set<string>();
@@ -169,6 +246,9 @@ export async function auditBomAndStock(
         if (meta?.libraryType === 'Basic') basicCount++;
         else if (meta?.libraryType === 'Extended') extendedCount++;
       }
+      if (i + concurrency < codes.length) {
+        await new Promise((r) => setTimeout(r, 120));
+      }
     }
   }
 
@@ -184,7 +264,7 @@ export async function auditBomAndStock(
           reportedStockIssues.add(`unverified:${lcsc}`);
           diagnostics.push({
             code: 'BOM_LIVE_STOCK_UNVERIFIED',
-            severity: 'warning',
+            severity: strictLiveStock ? 'error' : 'warning',
             category: 'erc',
             message: `Could not verify live LCSC stock for ${lcsc} (${comp.ref}).`,
             refs: [comp.ref],
@@ -217,12 +297,12 @@ export async function auditBomAndStock(
       }
     }
 
-    // MPN / description resistance cross-check against schematic value
+    // MPN / description resistance & capacitance cross-check against schematic value
+    const candidates = [comp.mpn, meta?.mpn, meta?.description].filter(
+      (v): v is string => Boolean(v && v.trim()),
+    );
     const expectedOhms = parseOhms(comp.value);
     if (expectedOhms !== null && expectedOhms > 0) {
-      const candidates = [comp.mpn, meta?.mpn, meta?.description].filter(
-        (v): v is string => Boolean(v && v.trim()),
-      );
       for (const candidate of candidates) {
         const decoded = decodePartOhmsFromMpn(candidate);
         if (decoded !== null && decoded > 0) {
@@ -241,13 +321,35 @@ export async function auditBomAndStock(
         }
       }
     }
+
+    const expectedFarads = parseFarads(comp.value);
+    if (expectedFarads !== null && expectedFarads > 0) {
+      for (const candidate of candidates) {
+        const decoded = decodePartFaradsFromMpn(candidate);
+        if (decoded !== null && decoded > 0) {
+          const relDiff = Math.abs(decoded - expectedFarads) / expectedFarads;
+          if (relDiff > 0.1) {
+            diagnostics.push({
+              code: 'BOM_VALUE_MPN_MISMATCH',
+              severity: 'error',
+              category: 'erc',
+              message: `Component ${comp.ref} schematic value is ${comp.value} (${expectedFarads}F) but MPN/spec "${candidate}" decodes to ${decoded}F.`,
+              refs: [comp.ref],
+              suggestion: `Replace ${comp.ref} (${lcsc ?? 'no LCSC'}) with a capacitor matching ${comp.value} or mark DNP.`,
+            });
+            break;
+          }
+        }
+      }
+    }
   }
 
   return { diagnostics, basicCount, extendedCount };
 }
 
 function parseDelimitedRows(text: string): Array<Record<string, string>> {
-  const lines = text
+  const cleaned = text.replace(/^\uFEFF/, '');
+  const lines = cleaned
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter((l) => l.length > 0);
@@ -286,12 +388,205 @@ function parseDelimitedRows(text: string): Array<Record<string, string>> {
   return rows;
 }
 
-function parseCoordToMil(raw: string): number {
+function parseCoordToMil(raw: string, assumeMm = false): number {
   const cleaned = raw.trim().toLowerCase();
   const num = Number.parseFloat(cleaned.replace(/[^0-9.-]/g, ''));
   if (!Number.isFinite(num)) return 0;
-  if (cleaned.endsWith('mm')) return Math.round(num * 39.3701 * 100) / 100;
+  if (assumeMm || cleaned.endsWith('mm')) return Math.round(num * 39.37007874 * 100) / 100;
   return num;
+}
+
+export function inferComponentRole(
+  ref: string,
+  value: string,
+  footprint?: string,
+): ComponentRole {
+  const r = ref.trim().toUpperCase();
+  const v = value.trim().toUpperCase();
+  const fp = (footprint ?? '').trim().toUpperCase();
+
+  if (/^FID/.test(r) || fp.includes('FIDUCIAL')) return 'fiducial';
+  if (/^MH/.test(r) || fp.includes('MOUNT') || fp.includes('NPTH')) return 'mounting_hole';
+  if (/^TP/.test(r) || fp.includes('TESTPOINT') || fp.includes('TP_')) return 'test_point';
+  if (v.includes('ESP32') && (v.includes('MINI') || v.includes('WROOM') || fp.includes('MINI'))) {
+    return 'antenna_module';
+  }
+  if (/^L\d/.test(r)) return 'inductor';
+  if (/^(J|P|CN|USB|RF)\d*/.test(r) || fp.includes('USB') || fp.includes('BNC') || fp.includes('HDR')) {
+    return 'connector';
+  }
+  if (/^U\d/.test(r)) return 'ic';
+  if (/^C\d/.test(r)) {
+    const f = parseFarads(value);
+    if (f !== null && f >= 1e-8 && f <= 1e-5) return 'decoupling';
+  }
+  return 'passive';
+}
+
+export function estimateFootprintSizeMil(
+  footprint?: string,
+  ref?: string,
+): { widthMil: number; heightMil: number; isThroughHole: boolean } {
+  const fp = (footprint ?? '').trim().toUpperCase();
+  const isThroughHole =
+    /\b(TH|THT|DIP|HDR|BNC|AXIAL|RADIAL|NPTH)\b/.test(fp) ||
+    fp.includes('CONN-TH');
+
+  // Parse metric Lx.y-Wx.y or LxW mm embedded in EasyEDA Pro footprint names
+  const lwMatch = /L(\d+(?:\.\d+)?)[_-]W(\d+(?:\.\d+)?)/.exec(fp);
+  if (lwMatch) {
+    const w = Math.max(20, Math.round(Number.parseFloat(lwMatch[1]) * 39.37007874));
+    const h = Math.max(20, Math.round(Number.parseFloat(lwMatch[2]) * 39.37007874));
+    return { widthMil: w, heightMil: h, isThroughHole };
+  }
+
+  const mmPairMatch = /(\d+(?:\.\d+)?)[xX×](\d+(?:\.\d+)?)\s*MM/.exec(fp);
+  if (mmPairMatch) {
+    const w = Math.max(20, Math.round(Number.parseFloat(mmPairMatch[1]) * 39.37007874));
+    const h = Math.max(20, Math.round(Number.parseFloat(mmPairMatch[2]) * 39.37007874));
+    return { widthMil: w, heightMil: h, isThroughHole };
+  }
+
+  const table: Array<[RegExp, number, number]> = [
+    [/0201/, 30, 20],
+    [/0402/, 45, 25],
+    [/0603/, 70, 40],
+    [/0805/, 90, 55],
+    [/1206/, 135, 70],
+    [/1210/, 135, 105],
+    [/2512/, 260, 130],
+    [/SOT-?23-?6/, 120, 115],
+    [/SOT-?23/, 120, 100],
+    [/SOT-?223/, 270, 260],
+    [/SOD-?123/, 150, 75],
+    [/SOD-?323/, 105, 55],
+    [/SMA\b/, 210, 115],
+    [/SMB\b/, 220, 150],
+    [/SMC\b/, 320, 240],
+    [/TSSOP-?8/, 200, 260],
+    [/E?SOP-?8|SOIC-?8/, 240, 200],
+    [/SOIC-?16/, 400, 240],
+    [/TO-?252|DPAK/, 270, 390],
+    [/ESP32/, 650, 520],
+  ];
+  for (const [re, widthMil, heightMil] of table) {
+    if (re.test(fp)) return { widthMil, heightMil, isThroughHole };
+  }
+
+  if (ref && /^(FID|TP)/i.test(ref)) return { widthMil: 45, heightMil: 45, isThroughHole: false };
+  return { widthMil: 80, heightMil: 50, isThroughHole };
+}
+
+export interface ParsedBomRow {
+  ref: string;
+  value: string;
+  lcsc?: string;
+  mpn?: string;
+  footprint?: string;
+  dnp: boolean;
+}
+
+export interface ParsedPnpRow {
+  ref: string;
+  xMil: number;
+  yMil: number;
+  rotationDeg: number;
+  layer: 'top' | 'bottom';
+  footprint?: string;
+  device?: string;
+  dnp: boolean;
+}
+
+export function parseEasyEdaCsvMaps(params: {
+  bomCsv?: string;
+  pickPlaceCsv?: string;
+}): {
+  bomByRef: Map<string, ParsedBomRow>;
+  pnpByRef: Map<string, ParsedPnpRow>;
+} {
+  const bomByRef = new Map<string, ParsedBomRow>();
+  const pnpByRef = new Map<string, ParsedPnpRow>();
+
+  if (params.pickPlaceCsv) {
+    const pnpRows = parseDelimitedRows(params.pickPlaceCsv);
+    for (const row of pnpRows) {
+      const ref = (row['designator'] || row['reference'] || row['ref'] || '').trim();
+      if (!ref) continue;
+      const xKey = ['mid x', 'center-x(mm)', 'center-x(mil)', 'pad x', 'x'].find(
+        (k) => row[k] !== undefined && row[k] !== '',
+      );
+      const yKey = ['mid y', 'center-y(mm)', 'center-y(mil)', 'pad y', 'y'].find(
+        (k) => row[k] !== undefined && row[k] !== '',
+      );
+      const xMil = xKey ? parseCoordToMil(row[xKey], xKey.includes('(mm)')) : 0;
+      const yMil = yKey ? parseCoordToMil(row[yKey], yKey.includes('(mm)')) : 0;
+      const rotationDeg = Number.parseFloat(row['rotation'] || row['rot'] || '0') || 0;
+      const layerRaw = (row['layer'] || 'top').trim().toLowerCase();
+      const layer: 'top' | 'bottom' =
+        layerRaw === 'b' || layerRaw.includes('bot') ? 'bottom' : 'top';
+      const bomFlag = (row['bom'] || row['mounted'] || '').trim().toLowerCase();
+      const dnp = bomFlag === 'no' || bomFlag === 'false' || bomFlag === 'dnp';
+
+      pnpByRef.set(ref, {
+        ref,
+        xMil,
+        yMil,
+        rotationDeg,
+        layer,
+        footprint: row['footprint'] || undefined,
+        device: row['device'] || row['comment'] || row['value'] || undefined,
+        dnp,
+      });
+    }
+  }
+
+  if (params.bomCsv) {
+    const bomRows = parseDelimitedRows(params.bomCsv);
+    for (const row of bomRows) {
+      const desRaw =
+        row['reference'] ||
+        row['designator'] ||
+        row['designators'] ||
+        row['ref'] ||
+        '';
+      const refs = desRaw
+        .split(/[\s,;]+/)
+        .map((r) => r.trim())
+        .filter(Boolean);
+
+      const value = row['value'] || row['comment'] || row['device'] || 'UNKNOWN';
+      const lcsc =
+        row['lcsc'] ||
+        row['lcsc part'] ||
+        row['lcsc part name'] ||
+        row['supplier part'] ||
+        row['jlcpcb part #'] ||
+        undefined;
+      const mpn =
+        row['mpn'] ||
+        row['manufacturer part'] ||
+        row['manufacturer part number'] ||
+        undefined;
+      const footprint = row['footprint'] || undefined;
+      const dnpFlag = (row['dnp'] || row['bom'] || row['mounted'] || '')
+        .trim()
+        .toLowerCase();
+      const dnp = dnpFlag === 'no' || dnpFlag === 'false' || dnpFlag === 'dnp' || dnpFlag === 'yes' && row['dnp'] !== undefined;
+
+      for (const ref of refs) {
+        bomByRef.set(ref, {
+          ref,
+          value,
+          lcsc: lcsc?.trim() || undefined,
+          mpn: mpn?.trim() || undefined,
+          footprint: footprint?.trim() || undefined,
+          dnp,
+        });
+      }
+    }
+  }
+
+  return { bomByRef, pnpByRef };
 }
 
 export function parseEasyEdaCsvToSnapshot(params: {
@@ -303,50 +598,45 @@ export function parseEasyEdaCsvToSnapshot(params: {
   bomCsv: string;
   pickPlaceCsv: string;
 }): BoardSnapshot {
-  const bomRows = parseDelimitedRows(params.bomCsv);
-  const pnpRows = parseDelimitedRows(params.pickPlaceCsv);
+  const { bomByRef, pnpByRef } = parseEasyEdaCsvMaps({
+    bomCsv: params.bomCsv,
+    pickPlaceCsv: params.pickPlaceCsv,
+  });
 
-  const pnpByRef = new Map<string, Record<string, string>>();
-  for (const row of pnpRows) {
-    const ref = row['designator'] || row['ref'] || '';
-    if (ref) pnpByRef.set(ref, row);
+  const allRefs = new Set<string>([...bomByRef.keys(), ...pnpByRef.keys()]);
+  const components: PcbComponentSnapshot[] = [];
+
+  for (const ref of allRefs) {
+    const bom = bomByRef.get(ref);
+    const pnp = pnpByRef.get(ref);
+    const value = bom?.value || pnp?.device || 'UNKNOWN';
+    const footprint = bom?.footprint || pnp?.footprint;
+    const role = inferComponentRole(ref, value, footprint);
+    const size = estimateFootprintSizeMil(footprint, ref);
+    const dnp = bom ? bom.dnp : (pnp?.dnp ?? true);
+
+    components.push({
+      ref,
+      value,
+      lcsc: bom?.lcsc,
+      mpn: bom?.mpn,
+      footprint,
+      role,
+      dnp,
+      layer: pnp?.layer ?? 'top',
+      xMil: pnp?.xMil ?? 0,
+      yMil: pnp?.yMil ?? 0,
+      rotationDeg: pnp?.rotationDeg ?? 0,
+      widthMil: size.widthMil,
+      heightMil: size.heightMil,
+      isThroughHole: size.isThroughHole,
+    });
   }
 
-  const components: PcbComponentSnapshot[] = [];
-  for (const row of bomRows) {
-    const desRaw = row['designator'] || row['designators'] || row['ref'] || '';
-    const refs = desRaw
-      .split(/[\s,;]+/)
-      .map((r) => r.trim())
-      .filter(Boolean);
-
-    const value = row['comment'] || row['value'] || 'UNKNOWN';
-    const lcsc = row['lcsc part name'] || row['supplier part'] || row['lcsc'] || undefined;
-    const mpn = row['manufacturer part'] || row['mpn'] || undefined;
-    const footprint = row['footprint'] || undefined;
-
-    for (const ref of refs) {
-      const pnp = pnpByRef.get(ref);
-      const xMil = pnp ? parseCoordToMil(pnp['mid x'] || pnp['x'] || '0') : 0;
-      const yMil = pnp ? parseCoordToMil(pnp['mid y'] || pnp['y'] || '0') : 0;
-      const rotationDeg = pnp ? Number.parseFloat(pnp['rotation'] || '0') || 0 : 0;
-      const layerRaw = (pnp?.['layer'] || 'top').toLowerCase();
-      const layer = layerRaw.includes('bot') ? 'bottom' : 'top';
-
-      components.push({
-        ref,
-        value,
-        lcsc,
-        mpn,
-        footprint,
-        layer,
-        xMil,
-        yMil,
-        rotationDeg,
-        widthMil: 80,
-        heightMil: 50,
-      });
-    }
+  if (components.length === 0) {
+    throw new Error(
+      'CSV_PARSE_EMPTY: 0 components parsed from BOM/PnP CSV. Verify headers (e.g. reference/designator, value/comment, lcsc).',
+    );
   }
 
   return {

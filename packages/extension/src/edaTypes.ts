@@ -92,6 +92,15 @@ export interface EdaRuntime {
       rotation?: number,
     ): Promise<unknown>;
   };
+  sch_PrimitiveNetPort?: {
+    create?(
+      type: string,
+      net: string,
+      x: number,
+      y: number,
+      rotation?: number,
+    ): Promise<unknown>;
+  };
   sch_PrimitiveText?: {
     create?(
       x: number,

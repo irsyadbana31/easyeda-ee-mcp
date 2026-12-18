@@ -13,10 +13,19 @@ interface Box {
 }
 
 export function getComponentBBox(c: PcbComponentSnapshot): Box {
-  const rot = Math.abs(c.rotationDeg % 180);
-  const swap = Math.abs(rot - 90) < 1;
-  const w = swap ? c.heightMil : c.widthMil;
-  const h = swap ? c.widthMil : c.heightMil;
+  if (c.boundsMil) {
+    return {
+      x1: c.boundsMil.minX,
+      y1: c.boundsMil.minY,
+      x2: c.boundsMil.maxX,
+      y2: c.boundsMil.maxY,
+    };
+  }
+  const rad = (c.rotationDeg * Math.PI) / 180;
+  const cos = Math.abs(Math.cos(rad));
+  const sin = Math.abs(Math.sin(rad));
+  const w = c.widthMil * cos + c.heightMil * sin;
+  const h = c.widthMil * sin + c.heightMil * cos;
   return {
     x1: c.xMil - w / 2,
     y1: c.yMil - h / 2,
@@ -61,11 +70,14 @@ export function runPcbDfmLint(snapshot: BoardSnapshot): VerificationDiagnostic[]
         continue;
       }
       if (boxesOverlap(a.box, b.box)) {
+        const sameLayer = a.comp.layer === b.comp.layer;
         diagnostics.push({
-          code: 'PCB_COURTYARD_OVERLAP',
-          severity: 'error',
+          code: sameLayer ? 'PCB_COURTYARD_OVERLAP' : 'PCB_TH_OPPOSITE_SMD_OVERLAP',
+          severity: sameLayer ? 'error' : 'warning',
           category: 'layout',
-          message: `Courtyard overlap between ${a.comp.ref} and ${b.comp.ref} on ${a.comp.layer}.`,
+          message: sameLayer
+            ? `Courtyard overlap between ${a.comp.ref} and ${b.comp.ref} on ${a.comp.layer}.`
+            : `Through-hole/opposite-side overlap between ${a.comp.ref} (${a.comp.layer}) and ${b.comp.ref} (${b.comp.layer}); verify pin clearance.`,
           refs: [a.comp.ref, b.comp.ref],
           suggestion: `Move ${a.comp.ref} or ${b.comp.ref} to clear courtyard collision.`,
         });
@@ -108,7 +120,6 @@ export function runPcbDfmLint(snapshot: BoardSnapshot): VerificationDiagnostic[]
           nets: [track.net],
           suggestion: `Miter the ${Math.round(angleDeg)}° corner into two 45° segments (135° interior angle) and enable teardrops.`,
         });
-        break;
       }
     }
 
@@ -221,13 +232,25 @@ export function runPcbDfmLint(snapshot: BoardSnapshot): VerificationDiagnostic[]
       });
     }
 
-    // Check lateral 250-mil clearance around the antenna module
-    const lateralZone: Box = {
-      x1: item.box.x1 - 250,
-      y1: item.box.y1,
-      x2: item.box.x2 + 250,
-      y2: item.box.y2 + 100,
-    };
+    // Check lateral 250-mil clearance around the antenna module (board-edge aware)
+    const ox = snapshot.originXMil ?? 0;
+    const oy = snapshot.originYMil ?? 0;
+    const bx2 = ox + snapshot.widthMil;
+    const by2 = oy + snapshot.heightMil;
+    const dLeft = Math.abs(item.box.x1 - ox);
+    const dRight = Math.abs(bx2 - item.box.x2);
+    const dBottom = Math.abs(item.box.y1 - oy);
+    const dTop = Math.abs(by2 - item.box.y2);
+    const minEdge = Math.min(dLeft, dRight, dBottom, dTop);
+
+    const lateralZone: Box =
+      minEdge === dTop
+        ? { x1: item.box.x1 - 250, y1: item.box.y1 - 100, x2: item.box.x2 + 250, y2: by2 }
+        : minEdge === dBottom
+          ? { x1: item.box.x1 - 250, y1: oy, x2: item.box.x2 + 250, y2: item.box.y2 + 100 }
+          : minEdge === dLeft
+            ? { x1: ox, y1: item.box.y1 - 250, x2: item.box.x2 + 100, y2: item.box.y2 + 250 }
+            : { x1: item.box.x1 - 100, y1: item.box.y1 - 250, x2: bx2, y2: item.box.y2 + 250 };
     for (const other of bboxes) {
       if (other.comp.ref === item.comp.ref) continue;
       if (other.comp.role === 'fiducial' || other.comp.role === 'test_point') continue;

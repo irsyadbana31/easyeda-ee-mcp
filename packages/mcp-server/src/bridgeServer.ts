@@ -25,6 +25,7 @@ export interface BridgeServerOptions {
   host?: string;
   port?: number;
   requestTimeoutMs?: number;
+  authToken?: string;
 }
 
 interface PendingRequest {
@@ -37,6 +38,7 @@ export class EasyEdaBridgeServer {
   private readonly host: string;
   private readonly requestedPort: number;
   private readonly requestTimeoutMs: number;
+  private readonly authToken?: string;
   private boundPort: number;
   private wss: WebSocketServer | null = null;
   private activeClient: WebSocket | null = null;
@@ -48,6 +50,7 @@ export class EasyEdaBridgeServer {
     this.requestedPort = options.port ?? DEFAULT_WS_PORT;
     this.boundPort = this.requestedPort;
     this.requestTimeoutMs = options.requestTimeoutMs ?? 15_000;
+    this.authToken = options.authToken;
   }
 
   async start(): Promise<{ host: string; port: number }> {
@@ -59,6 +62,13 @@ export class EasyEdaBridgeServer {
       const wss = new WebSocketServer({
         host: this.host,
         port: this.requestedPort,
+        verifyClient: (info: { req: { headers: { origin?: string } } }) => {
+          const origin = info.req.headers.origin;
+          if (origin && /^https?:\/\//i.test(origin)) {
+            return false;
+          }
+          return true;
+        },
       });
 
       const onStartupError = (err: Error) => {
@@ -80,14 +90,12 @@ export class EasyEdaBridgeServer {
 
   private attachHandlers(wss: WebSocketServer): void {
     wss.on('connection', (ws) => {
-      if (this.activeClient && this.activeClient !== ws) {
-        this.activeClient.close(1000, 'Replaced by newer EasyEDA bridge connection');
-      }
-      this.activeClient = ws;
-      this.sessionInfo = {
-        connected: true,
-        connectedAt: new Date().toISOString(),
-      };
+      let authenticated = false;
+      const helloTimer = setTimeout(() => {
+        if (!authenticated) {
+          ws.close(1008, 'Bridge hello timeout');
+        }
+      }, 3000);
 
       ws.on('message', (raw) => {
         let msg: BridgeHelloMessage | BridgeResponse | null = null;
@@ -100,15 +108,30 @@ export class EasyEdaBridgeServer {
         if (!msg || typeof msg !== 'object') return;
 
         if (msg.type === 'hello') {
+          if (this.authToken && msg.authToken !== this.authToken) {
+            clearTimeout(helloTimer);
+            ws.close(1008, 'Invalid bridge auth token');
+            return;
+          }
+          authenticated = true;
+          clearTimeout(helloTimer);
+          if (this.activeClient && this.activeClient !== ws) {
+            this.activeClient.close(1000, 'Replaced by newer EasyEDA bridge connection');
+          }
+          this.activeClient = ws;
           this.sessionInfo = {
             connected: true,
-            connectedAt: this.sessionInfo.connectedAt ?? new Date().toISOString(),
+            connectedAt: new Date().toISOString(),
             extensionVersion: msg.extensionVersion,
             easyedaVersion: msg.easyedaVersion,
             projectName: msg.projectName,
             documentType: msg.documentType,
             documentUuid: msg.documentUuid,
           };
+          return;
+        }
+
+        if (!authenticated || this.activeClient !== ws) {
           return;
         }
 
@@ -131,6 +154,7 @@ export class EasyEdaBridgeServer {
       });
 
       ws.on('close', () => {
+        clearTimeout(helloTimer);
         if (this.activeClient === ws) {
           this.activeClient = null;
           this.sessionInfo = { connected: false };

@@ -188,4 +188,41 @@ describe('MCP Server & WebSocket Bridge Integration', () => {
     const data = parseToolJson(res);
     expect(data.title).toBe('Live Board');
   });
+
+  it('rejects browser Origin and invalid authToken on the WS bridge', async () => {
+    const authedBridge = new EasyEdaBridgeServer({
+      host: '127.0.0.1',
+      port: 0,
+      authToken: 'secret-phase6-token',
+    });
+    const bound = await authedBridge.start();
+    try {
+      await expect(
+        new Promise<void>((resolve, reject) => {
+          const ws = new WebSocket(`ws://127.0.0.1:${bound.port}`, {
+            headers: { Origin: 'http://localhost:3000' },
+          });
+          ws.on('open', () => {
+            ws.close();
+            resolve();
+          });
+          ws.on('error', (err) => reject(err));
+        }),
+      ).rejects.toThrow();
+
+      await new Promise<void>((resolve) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${bound.port}`);
+        ws.on('open', () => {
+          ws.send(JSON.stringify({ type: 'hello', extensionVersion: '0.1.0', authToken: 'wrong' }));
+        });
+        ws.on('close', (code) => {
+          expect(code).toBe(1008);
+          resolve();
+        });
+      });
+      expect(authedBridge.getStatus().connected).toBe(false);
+    } finally {
+      await authedBridge.stop();
+    }
+  });
 });
