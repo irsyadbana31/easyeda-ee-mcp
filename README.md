@@ -1,49 +1,143 @@
 # easyeda-ee-mcp
 
-EE-grade schematic layout engine, circuit verifier, 10-tool MCP server, and EasyEDA Pro V4 connector (`.eext`) — **MIT licensed**.
+EE-grade schematic layout engine, circuit verifier, 0-lock PCB/BOM multi-agent sidecar for `oaslananka/easyeda-mcp-pro` (`v1.30.2`), **16-tool MCP server** (`stdio`), and EasyEDA Pro V4 connector (`.eext`) — **MIT licensed**.
 
-Instead of letting an LLM guess raw `(x, y)` coordinates (which produces overlapping wires and "AI-looking" spaghetti schematics), the AI only emits a semantic **Schematic Blueprint** (functional blocks, verified parts, and nets). A deterministic Electrical Engineering layout engine then handles grid snapping, left-to-right signal flow, VCC-up / GND-down conventions, orthogonal routing, net labels, and anti-collision text placement before writing pin-exact to EasyEDA Pro V4.
+Instead of letting an LLM guess raw `(x, y)` coordinates (which produces overlapping wires and "AI-looking" spaghetti schematics), this project provides two complementary capabilities:
+
+1. **Semantic EE Schematic Engine (10 tools):** The AI emits a semantic **Schematic Blueprint** (functional blocks, verified parts, and nets — zero raw `(x, y)` coordinates). A deterministic 100-mil Electrical Engineering layout engine handles grid snapping, left-to-right signal flow, VCC-up / GND-down conventions, orthogonal routing, net labels, and anti-collision text placement, paired with ERC + EE circuit assertions before optional pin-exact write to EasyEDA Pro V4 via `.eext` (`ws://127.0.0.1:8765`).
+2. **0-Lock Multi-Agent PCB/BOM Sidecar (6 tools):** Runs 100% offline/parallel alongside `oaslananka/easyeda-mcp-pro v1.30.2` (port `49620`) without touching the serial EasyEDA bridge. Closes live LCSC stock & schematic-value-vs-MPN mismatch checks, PCB DFM/EMC geometry lint, RAM patch simulation + conflict detection + `oaslananka` call compilation, crash-safe JSONL idempotency journaling, and on-disk `.epro` / 4-layer Gerber ZIP verification.
 
 ## Architecture
 
 ```text
-AI Agent (Blueprint JSON: blocks, components, nets — NO X,Y coordinates)
+AI Agent (Blueprint JSON or BoardSnapshot — NO raw X,Y guessing)
    │
    ▼
-@easyeda-ee-mcp/mcp-server  → 10 focused MCP tools (stdio) + WS Bridge (127.0.0.1:8765)
+@easyeda-ee-mcp/mcp-server  → 16 focused MCP tools (stdio) + WS Bridge (127.0.0.1:8765)
    │
+   ├──▶ @easyeda-ee-mcp/shared       → Zod SchematicBlueprint DSL, LayoutIR, Bridge & Snapshot schemas
    ├──▶ @easyeda-ee-mcp/ee-layout    → Deterministic 100-mil EE Layout Engine + SVG Renderer
    ├──▶ @easyeda-ee-mcp/ee-verifier  → ERC rules, EE assertions (USB-C 5.1k, I2C, decoupling, LED) & Layout Lint
+   ├──▶ @easyeda-ee-mcp/sidecar      → PCB DFM/EMC lint, LCSC live stock & MPN audit, RAM PatchSimulator, JSONL Journal, Disk Verifier
    └──▶ @easyeda-ee-mcp/extension    → EasyEDA Pro V4 Connector (.eext) with pin-exact readback
 ```
 
-## Quick Start
+See also:
+- [docs/agy-parallel-oaslananka-playbook.md](./docs/agy-parallel-oaslananka-playbook.md) — Parallel multi-agent workflow alongside `oaslananka v1.30.2`.
+- [workflows/parallel_pcb_audit_patch.py](./workflows/parallel_pcb_audit_patch.py) — `run_workflow` script orchestrating 3 parallel specialist agents (`BOM_Protection_Agent`, `RF_EMC_Placement_Agent`, `Routing_DFM_Agent`).
+
+## MCP Tool Reference (16 Tools)
+
+### Core EE Schematic Tools (10)
+
+| # | Tool | Mode | Description |
+| :--- | :--- | :--- | :--- |
+| 1 | `ee_doctor` | Offline | Check EasyEDA Pro WS bridge status (`ws://127.0.0.1:8765`), active project, and document info. |
+| 2 | `ee_get_example_blueprint` | Offline | Return minimal valid `SchematicBlueprint` JSON reference. |
+| 3 | `ee_validate_blueprint` | Offline | Validate `SchematicBlueprint` schema offline. |
+| 4 | `ee_verify_schematic` | Offline | Run ERC rules + EE circuit assertions (USB-C 5.1k CC, I2C pull-ups, IC decoupling, LED resistor, EN/RST pull-up) + layout lint. |
+| 5 | `ee_layout_schematic` | Offline | Compute deterministic 100-mil grid EE layout (frames, L-to-R signal flow, VCC-up/GND-down, orthogonal wires, anti-collision labels). |
+| 6 | `ee_render_svg` | Offline | Render EasyEDA-style schematic SVG preview (inline or saved to disk). |
+| 7 | `ee_read_live_schematic` | `.eext` Bridge | Read structured pin-exact snapshot from open EasyEDA Pro schematic. |
+| 8 | `ee_apply_schematic` | `.eext` Bridge | Verify + layout + write `SchematicBlueprint` to live EasyEDA Pro (`confirmWrite=true`, 0 errors required). |
+| 9 | `ee_search_library` | `.eext` Bridge | Search components/devices in connected EasyEDA Pro / LCSC library. |
+| 10 | `ee_run_checks_and_export` | `.eext` Bridge | Run native EasyEDA ERC/DRC, save, or export BOM/Gerber/Netlist/PDF (`confirmAction=true` for save/export). |
+
+### Multi-Agent PCB & BOM Sidecar Tools (6)
+
+All 6 sidecar tools run **without touching the EasyEDA bridge**:
+
+| # | Tool | Mode | Description |
+| :--- | :--- | :--- | :--- |
+| 11 | `sidecar_import_placement_context` | Offline | Convert raw `easyeda_pcb_placement_context` JSON (`oaslananka v1.30.2`) into a normalized `BoardSnapshot`. |
+| 12 | `sidecar_parse_jlcpcb_csvs` | Offline | Parse exported EasyEDA BOM CSV + Pick-and-Place CSV on disk into a `BoardSnapshot`. |
+| 13 | `sidecar_audit_snapshot` | Offline / LCSC HTTP | Offline PCB DFM/EMC lint (courtyard overlap, `90°` trace bends, `0.5 oz` inner-layer trace width, `>160 mil` decoupling cap distance, via-in-pad, `250 mil` lateral antenna keepout) + BOM value-vs-MPN mismatch & optional live LCSC stock check (`checkLiveStock=true`). |
+| 14 | `sidecar_merge_and_simulate_patches` | Offline | Merge parallel `PatchPlan`s from specialist agents, detect inter-agent conflicts, simulate result in RAM, re-run linter, and compile ordered `oaslananka v1.30.2` tool calls. |
+| 15 | `sidecar_journal_manage` | Offline | Crash-safe JSONL idempotency journal (`status`, `is_committed`, `record_commit`, `record_fail`) for resumable serial replay. |
+| 16 | `sidecar_verify_disk_artifacts` | Offline | Verify physical `.epro` saves (ZIP magic, size, mtime, SHA-256 delta) or 2L/4L JLCPCB export directories (`GTL/G1/G2/GBL/GTS/GBS/GKO/DRL` + non-empty BOM/CPL CSVs). |
+
+## Build & Verification
 
 ```bash
 npm install
 npm run build
 npm run typecheck
-npm test
+npm test              # Runs 6 test suites / 31 Vitest tests
 npm run demo:svg      # Generates EE-style SVG preview
 npm run demo:verify   # Runs ERC + EE assertions on ESP32-S3 demo
 npm run pack:eext     # Builds packages/extension/dist/easyeda-ee-mcp-bridge.eext
 ```
 
-### 1. Install the EasyEDA Pro Extension
-1. Open EasyEDA Pro V4 -> **Extensions Manager** -> **Import Extension**.
-2. Select `packages/extension/dist/easyeda-ee-mcp-bridge.eext`.
-3. Enable **Allow interactive with external** for **EasyEDA EE MCP Bridge**.
+## Deployment & Quick Test on AGY Box
 
-### 2. Connect Your MCP Client
-Add to your MCP client config (Claude Desktop, Cursor, VS Code, Codex, Antigravity):
+### 1. Clone / Pull & Build on AGY Box
+
+```bash
+git clone https://github.com/irsyadbana31/easyeda-ee-mcp.git ~/repos/easyeda-ee-mcp
+# or if already cloned:
+cd ~/repos/easyeda-ee-mcp && git pull origin main
+
+npm install
+npm run build
+npm test
+```
+
+### 2. Register in AGY CLI (`agy mcp add`)
+
+Choose the mode matching your workflow:
+
+- **Mode A — Sidecar / Parallel Multi-Session Mode (alongside `oaslananka` on port `49620`):**
+  Set `EASYEDA_EE_WS_PORT=0` so every parallel AGY session binds an ephemeral WebSocket port with zero `EADDRINUSE` collisions:
+
+  ```bash
+  agy mcp add easyeda-ee -e EASYEDA_EE_WS_PORT=0 -- node /path/to/easyeda-ee-mcp/packages/mcp-server/dist/cli.js
+  ```
+
+- **Mode B — Full `.eext` Schematic Bridge Mode (`127.0.0.1:8765`):**
+  Uses the default port `8765` (does not conflict with `oaslananka`'s port `49620`):
+
+  ```bash
+  agy mcp add easyeda-ee -- node /path/to/easyeda-ee-mcp/packages/mcp-server/dist/cli.js
+  ```
+
+  Then in EasyEDA Pro V4:
+  1. Open **Extensions Manager** -> **Import Extension**.
+  2. Select `packages/extension/dist/easyeda-ee-mcp-bridge.eext`.
+  3. Enable **Allow interactive with external** for **EasyEDA EE MCP Bridge**.
+
+> **AGY Box Operational Notes:**
+> - For headless AGY CLI runs, make sure `mcp(*)` is allowed in `~/.gemini/antigravity-cli/settings.json`.
+> - Never `pkill` EasyEDA Pro Desktop — always close it gracefully so the extension/bridge state stays healthy.
+
+### 3. Standard MCP Client JSON Config
+
+For generic MCP clients (Claude Desktop, Cursor, VS Code, Codex, or manual `mcp_config.json`):
 
 ```json
 {
   "mcpServers": {
     "easyeda-ee": {
       "command": "node",
-      "args": ["/absolute/path/to/easyeda-ee-mcp/packages/mcp-server/dist/cli.js"]
+      "args": ["/absolute/path/to/easyeda-ee-mcp/packages/mcp-server/dist/cli.js"],
+      "env": {
+        "EASYEDA_EE_WS_HOST": "127.0.0.1",
+        "EASYEDA_EE_WS_PORT": "0"
+      }
     }
   }
 }
 ```
+
+*(Set `"EASYEDA_EE_WS_PORT": "8765"` if connecting the `.eext` extension on the fixed default port.)*
+
+### 4. 3-Step Smoke Test Checklist on AGY Box
+
+1. **MCP Transport, EE Verifier & SVG Layout Engine (Offline):**
+   - Call `ee_doctor` (confirms server & WS port bound)
+   - Call `ee_get_example_blueprint` -> `ee_verify_schematic` -> `ee_render_svg`
+2. **Sidecar Audit & Disk Artifact Verification (Offline + LCSC Stock):**
+   - Call `sidecar_import_placement_context` (from `oaslananka v1.30.2`) or `sidecar_parse_jlcpcb_csvs`
+   - Call `sidecar_audit_snapshot` with `checkLiveStock: true`
+   - Call `sidecar_verify_disk_artifacts` on an existing `.epro` file or JLCPCB export directory
+3. **Live `.eext` Schematic Bridge *(Optional, Mode B only)*:**
+   - Call `ee_doctor` (verify `connected: true`) -> `ee_read_live_schematic`
