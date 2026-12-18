@@ -63,11 +63,12 @@ describe('MCP Server & WebSocket Bridge Integration', () => {
     return ws;
   }
 
-  it('registers 16 focused MCP tools (10 core EE + 6 sidecar)', async () => {
+  it('registers 17 focused MCP tools (11 core EE + 6 sidecar)', async () => {
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
     expect(names).toEqual([
       'ee_apply_schematic',
+      'ee_audit_live_schematic',
       'ee_doctor',
       'ee_get_example_blueprint',
       'ee_layout_schematic',
@@ -84,6 +85,43 @@ describe('MCP Server & WebSocket Bridge Integration', () => {
       'sidecar_parse_jlcpcb_csvs',
       'sidecar_verify_disk_artifacts',
     ]);
+  });
+
+  it('audits schematic snapshots offline via ee_audit_live_schematic', async () => {
+    const res = await client.callTool({
+      name: 'ee_audit_live_schematic',
+      arguments: {
+        snapshot: {
+          sheet: { paper: 'A4', width: 1170, height: 830 },
+          components: [
+            {
+              ref: 'C1',
+              value: '100nF',
+              x: 100,
+              y: 100,
+              pins: [
+                { number: '1', name: '1', x: 80, y: 100 },
+                { number: '2', name: '2', x: 120, y: 100 },
+              ],
+            },
+          ],
+          wires: [
+            { points: [80, 100, 50, 100], net: '+3V3' },
+            { points: [120, 100, 150, 100], net: 'GND' },
+          ],
+          netFlags: [],
+          netPorts: [
+            { net: '+3V3', x: 50, y: 100 },
+            { net: 'GND', x: 150, y: 100 },
+          ],
+          texts: [],
+        },
+      },
+    });
+    expect(res.isError).toBeFalsy();
+    const data = parseToolJson(res) as { passed: boolean; diagnostics: Array<{ code: string }> };
+    expect(data.passed).toBe(false);
+    expect(data.diagnostics.some((d) => d.code === 'SCH_HORIZONTAL_POWER_PASSIVE')).toBe(true);
   });
 
   it('reports disconnected then connected status via ee_doctor', async () => {

@@ -89,6 +89,32 @@ export interface NetLabel {
   kind: NetKind;
 }
 
+export interface NoConnectFlag {
+  x: number;
+  y: number;
+  ref: string;
+  pin: string;
+}
+
+export interface SymbolPinOffset {
+  number: string;
+  name: string;
+  side: PinSide;
+  dx: number;
+  dy: number;
+}
+
+export interface MeasuredSymbolGeometry {
+  width: number;
+  height: number;
+  originOffsetX: number;
+  originOffsetY: number;
+  rotationOverride?: number;
+  pins: SymbolPinOffset[];
+}
+
+export type SymbolGeometryMap = Record<string, MeasuredSymbolGeometry>;
+
 export interface LayoutMetrics {
   gridUnit: number;
   allGridSnapped: boolean;
@@ -102,18 +128,27 @@ export interface LayoutMetrics {
   labelCollisions: number;
   visualOverlaps: number;
   interBlockSpaghettiWires: number;
+  directWireNetRatio: number;
+  isolatedPassiveIslands: number;
+  wireCrossings: number;
+  fourWayJunctions: number;
+  wireBodyCollisions: number;
+  sheetOverflows: number;
 }
 
 export interface LayoutResult {
   title: string;
   revision: string;
   author: string;
+  paper: 'A4' | 'A3' | 'A2';
   sheet: Rect;
+  titleBlock: Rect;
   blocks: BlockFrame[];
   components: PlacedComponent[];
   wires: WireSegment[];
   junctions: JunctionDot[];
   powerSymbols: PowerSymbol[];
   netLabels: NetLabel[];
+  noConnects: NoConnectFlag[];
   metrics: LayoutMetrics;
 }

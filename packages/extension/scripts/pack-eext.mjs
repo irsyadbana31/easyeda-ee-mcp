@@ -13,7 +13,6 @@ const bundleDir = resolve(distDir, 'bundle');
 const bundleFile = resolve(bundleDir, 'index.js');
 const outFile = resolve(distDir, 'easyeda-ee-mcp-bridge.eext');
 
-// Standard CRC-32 table
 const crcTable = new Uint32Array(256);
 for (let n = 0; n < 256; n++) {
   let c = n;
@@ -45,66 +44,84 @@ function transpileCjs(filePath) {
 }
 
 function buildStandaloneCjsBundle() {
-  const sharedProtocolCode = transpileCjs(
-    resolve(repoRoot, 'packages/shared/src/bridgeProtocol.ts'),
-  );
-  const sharedGridCode = transpileCjs(
-    resolve(repoRoot, 'packages/shared/src/layoutIr.ts'),
-  );
-  const routerCode = transpileCjs(
-    resolve(repoRoot, 'packages/ee-layout/src/router.ts'),
-  );
-  const handlersCode = transpileCjs(resolve(extRoot, 'src/handlers.ts'));
-  const shimCode = transpileCjs(resolve(extRoot, 'src/runtimeShim.ts'));
-  const clientCode = transpileCjs(resolve(extRoot, 'src/bridgeClient.ts'));
-  const indexCode = transpileCjs(resolve(extRoot, 'src/index.ts'));
+  const modules = {
+    'shared/grid.js': transpileCjs(resolve(repoRoot, 'packages/shared/src/grid.ts')),
+    'shared/bridgeProtocol.js': transpileCjs(resolve(repoRoot, 'packages/shared/src/bridgeProtocol.ts')),
+    'shared/layoutIr.js': transpileCjs(resolve(repoRoot, 'packages/shared/src/layoutIr.ts')),
+    'shared/liveSchematicTypes.js': transpileCjs(resolve(repoRoot, 'packages/shared/src/liveSchematicTypes.ts')),
+
+    'ee-layout/symbolGeometry.js': transpileCjs(resolve(repoRoot, 'packages/ee-layout/src/symbolGeometry.ts')),
+    'ee-layout/subcircuitIdioms.js': transpileCjs(resolve(repoRoot, 'packages/ee-layout/src/subcircuitIdioms.ts')),
+    'ee-layout/blockPlacer.js': transpileCjs(resolve(repoRoot, 'packages/ee-layout/src/blockPlacer.ts')),
+    'ee-layout/labelPlacer.js': transpileCjs(resolve(repoRoot, 'packages/ee-layout/src/labelPlacer.ts')),
+    'ee-layout/router.js': transpileCjs(resolve(repoRoot, 'packages/ee-layout/src/router.ts')),
+    'ee-layout/coreLayout.js': transpileCjs(resolve(repoRoot, 'packages/ee-layout/src/coreLayout.ts')),
+
+    'ee-verifier/layoutLint.js': transpileCjs(resolve(repoRoot, 'packages/ee-verifier/src/layoutLint.ts')),
+
+    'ext/edaTypes.js': '// type-only',
+    'ext/runtimeShim.js': transpileCjs(resolve(extRoot, 'src/runtimeShim.ts')),
+    'ext/handlers.js': transpileCjs(resolve(extRoot, 'src/handlers.ts')),
+    'ext/bridgeClient.js': transpileCjs(resolve(extRoot, 'src/bridgeClient.ts')),
+    'ext/index.js': transpileCjs(resolve(extRoot, 'src/index.ts')),
+  };
+
+  const modEntries = Object.entries(modules)
+    .map(
+      ([id, code]) => `    ${JSON.stringify(id)}: function (require, module, exports) {\n${code}\n    }`,
+    )
+    .join(',\n');
 
   return `// Standalone CJS bundle for EasyEDA Pro Desktop (.eext)
 (function (rootExports) {
   var __mods = {
+${modEntries},
     "@easyeda-ee-mcp/shared": function (require, module, exports) {
-      var __p = { exports: {} };
-      (function (module, exports) {
-${sharedProtocolCode}
-      })(__p, __p.exports);
-      var __g = { exports: {} };
-      (function (module, exports) {
-${sharedGridCode}
-      })(__g, __g.exports);
-      Object.assign(exports, __p.exports, __g.exports);
+      Object.assign(
+        exports,
+        require("shared/grid.js"),
+        require("shared/bridgeProtocol.js"),
+        require("shared/layoutIr.js"),
+        require("shared/liveSchematicTypes.js")
+      );
     },
     "@easyeda-ee-mcp/ee-layout": function (require, module, exports) {
-${routerCode}
+      Object.assign(
+        exports,
+        require("ee-layout/coreLayout.js"),
+        require("ee-layout/router.js"),
+        require("ee-layout/blockPlacer.js"),
+        require("ee-layout/labelPlacer.js"),
+        require("ee-layout/symbolGeometry.js"),
+        require("ee-layout/subcircuitIdioms.js")
+      );
     },
-    "./edaTypes.js": function (require, module, exports) {
-      // Type-only module
-    },
-    "./handlers.js": function (require, module, exports) {
-${handlersCode}
-    },
-    "./runtimeShim.js": function (require, module, exports) {
-${shimCode}
-    },
-    "./bridgeClient.js": function (require, module, exports) {
-${clientCode}
-    },
-    "./index.js": function (require, module, exports) {
-${indexCode}
+    "@easyeda-ee-mcp/ee-verifier": function (require, module, exports) {
+      Object.assign(exports, require("ee-verifier/layoutLint.js"));
     }
   };
   var __cache = {};
-  function __req(id) {
-    if (__cache[id]) return __cache[id].exports;
-    var fn = __mods[id];
-    if (!fn) {
-      throw new Error("Cannot find bundled module: " + id);
+  function __resolve(fromId, reqId) {
+    if (__mods[reqId]) return reqId;
+    if (reqId.indexOf("./") === 0) {
+      var dir = fromId.indexOf("/") >= 0 ? fromId.slice(0, fromId.indexOf("/")) : "ext";
+      var cand = dir + "/" + reqId.slice(2);
+      if (__mods[cand]) return cand;
     }
-    var m = { exports: {} };
-    __cache[id] = m;
-    fn(__req, m, m.exports);
-    return m.exports;
+    throw new Error("Cannot find bundled module: " + reqId + " (from " + fromId + ")");
   }
-  var entry = __req("./index.js");
+  function __reqFrom(fromId) {
+    return function (reqId) {
+      var resolved = __resolve(fromId, reqId);
+      if (__cache[resolved]) return __cache[resolved].exports;
+      var m = { exports: {} };
+      __cache[resolved] = m;
+      __mods[resolved](__reqFrom(resolved), m, m.exports);
+      return m.exports;
+    };
+  }
+  var entry = __reqFrom("ext/index.js")("ext/index.js");
+  entry.__layoutFromValidatedBlueprint = __reqFrom("ee-layout/coreLayout.js")("ee-layout/coreLayout.js").layoutFromValidatedBlueprint;
   Object.assign(rootExports, entry);
 })(typeof module !== "undefined" && module.exports ? module.exports : (this.easyedaEeMcpBridge = {}));
 `;
@@ -175,7 +192,7 @@ function buildZip(entries) {
 mkdirSync(bundleDir, { recursive: true });
 const bundleCode = buildStandaloneCjsBundle();
 
-// Smoke-verify that the standalone CJS bundle loads cleanly in an isolated VM
+// Smoke-verify standalone CJS bundle + pure-TS layout engine in isolated VM
 const sandbox = {
   module: { exports: {} },
   exports: {},
@@ -187,6 +204,32 @@ const sandbox = {
 runInNewContext(bundleCode, sandbox);
 if (typeof sandbox.module.exports.eeMcpConnect !== 'function') {
   throw new Error('Bundle smoke check failed: eeMcpConnect missing');
+}
+const smokeLayout = sandbox.module.exports.__layoutFromValidatedBlueprint({
+  title: 'Smoke',
+  revision: '1.0',
+  blocks: [
+    {
+      id: 'b1',
+      title: 'Block 1',
+      role: 'power',
+      components: [
+        {
+          ref: 'R1',
+          kind: 'resistor',
+          value: '10k',
+          pins: [
+            { number: '1', name: '1', side: 'top', electricalType: 'passive' },
+            { number: '2', name: '2', side: 'bottom', electricalType: 'passive' },
+          ],
+        },
+      ],
+    },
+  ],
+  nets: [],
+});
+if (!smokeLayout || smokeLayout.components.length !== 1) {
+  throw new Error('Bundle smoke check failed: __layoutFromValidatedBlueprint failed');
 }
 
 writeFileSync(bundleFile, bundleCode, 'utf8');

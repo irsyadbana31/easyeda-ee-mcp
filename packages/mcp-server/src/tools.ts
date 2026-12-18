@@ -3,12 +3,18 @@ import { dirname, resolve } from 'node:path';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import {
+  LiveSchematicSnapshotSchema,
   SchematicBlueprintSchema,
   parseBlueprint,
+  type LiveSchematicSnapshot,
   type SchematicBlueprint,
 } from '@easyeda-ee-mcp/shared';
 import { layoutSchematic, renderSchematicSvg } from '@easyeda-ee-mcp/ee-layout';
-import { formatVerificationReport, verifySchematic } from '@easyeda-ee-mcp/ee-verifier';
+import {
+  auditLiveSchematic,
+  formatVerificationReport,
+  verifySchematic,
+} from '@easyeda-ee-mcp/ee-verifier';
 import { BridgeError, type EasyEdaBridgeServer } from './bridgeServer.js';
 
 function jsonResult(data: unknown, isError: boolean = false) {
@@ -294,13 +300,14 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
     'ee_apply_schematic',
     {
       description:
-        'Verify a SchematicBlueprint, compute its EE layout, and apply it to the live open EasyEDA Pro schematic. Requires confirmWrite=true and 0 verification errors.',
+        'Verify a SchematicBlueprint, compute its EE layout, and apply it to the live open EasyEDA Pro schematic using 2-pass true-symbol geometry probing. Requires confirmWrite=true and 0 verification errors.',
       inputSchema: {
         blueprint: SchematicBlueprintSchema,
         confirmWrite: z.boolean(),
+        clearExisting: z.boolean().optional(),
       },
     },
-    async ({ blueprint, confirmWrite }) => {
+    async ({ blueprint, confirmWrite, clearExisting }) => {
       try {
         if (!confirmWrite) {
           return jsonResult(
@@ -329,6 +336,7 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
         const remoteResult = (await bridge.request('schematic.apply_layout', {
           blueprint,
           layout,
+          clearExisting: clearExisting ?? false,
         })) as { unresolvedComponents?: string[]; [key: string]: unknown };
 
         const unresolved = remoteResult?.unresolvedComponents ?? [];
@@ -419,6 +427,34 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
           action === 'export_fab' ? { format: format ?? 'gerber' } : undefined,
         );
         return jsonResult(result);
+      } catch (err) {
+        return formatErrorResult(err);
+      }
+    },
+  );
+
+  // 17. ee_audit_live_schematic
+  server.registerTool(
+    'ee_audit_live_schematic',
+    {
+      description:
+        'Audit a live EasyEDA Pro schematic (or an offline LiveSchematicSnapshot) for EE drafting quality: pin-stub soup, horizontal power passives, IC GND label walls, NC net shorts, component/label/wire collisions, 4-way junctions, and sheet/title-block overflow.',
+      inputSchema: {
+        snapshot: LiveSchematicSnapshotSchema.optional(),
+        paper: z.enum(['A4', 'A3', 'A2']).optional(),
+        maxStubSoupRatio: z.number().min(0).max(1).optional(),
+      },
+    },
+    async ({ snapshot, paper, maxStubSoupRatio }) => {
+      try {
+        const targetSnapshot = snapshot
+          ? (snapshot as LiveSchematicSnapshot)
+          : ((await bridge.request('schematic.read_snapshot')) as LiveSchematicSnapshot);
+        const report = auditLiveSchematic(targetSnapshot, {
+          paper,
+          maxStubSoupRatio,
+        });
+        return jsonResult(report);
       } catch (err) {
         return formatErrorResult(err);
       }

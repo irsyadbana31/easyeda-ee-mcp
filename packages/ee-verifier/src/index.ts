@@ -2,4 +2,5 @@ export { verifySchematic, formatVerificationReport, type VerifyOptions } from '.
 export { runErcRules } from './ercRules.js';
 export { runEeAssertions } from './eeAssertions.js';
 export { runLayoutLint } from './layoutLint.js';
+export { auditLiveSchematic, type LiveAuditOptions } from './liveSchematicAudit.js';
 export { parseOhms, parseFarads } from './valueParser.js';

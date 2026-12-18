@@ -531,4 +531,173 @@ describe('EasyEDA Pro V4 Extension & Full E2E Chain', () => {
       Object.assign(g, prev);
     }
   });
+
+  it('runs 2-pass true-geometry re-layout on oversized native EasyEDA 4.1.128 symbols & flips inverted vertical cap polarity', async () => {
+    const g = globalThis as Record<string, unknown>;
+    const prev = {
+      SYS_Environment: g.SYS_Environment,
+      DMT_SelectControl: g.DMT_SelectControl,
+      LIB_Device: g.LIB_Device,
+      SCH_PrimitiveComponent: g.SCH_PrimitiveComponent,
+      SCH_PrimitiveWire: g.SCH_PrimitiveWire,
+      SCH_PrimitiveText: g.SCH_PrimitiveText,
+    };
+
+    const nativeComps: Array<{
+      id: string;
+      designator: string;
+      name: string;
+      supplierId: string;
+      x: number;
+      y: number;
+      rotation: number;
+      pins: Array<{ getState_PrimitiveId: () => string; getState_PinNumber: () => string; getState_PinName: () => string; getState_X: () => number; getState_Y: () => number; getState_Rotation: () => number }>;
+    }> = [];
+    const nativeWires: Array<{ line: number[]; net?: string }> = [];
+    const nativeFlags: Array<{ kind: string; net: string; x: number; y: number }> = [];
+    let seq = 1;
+
+    const bp = {
+      title: '2-Pass Oversized Symbol Test',
+      revision: '1.0',
+      blocks: [
+        {
+          id: 'pwr',
+          title: 'Regulator',
+          role: 'power' as const,
+          components: [
+            {
+              ref: 'U1',
+              kind: 'ic' as const,
+              value: 'AP2112K',
+              lcsc: 'C51118',
+              roleHint: 'main' as const,
+              pins: [
+                { number: '1', name: 'VIN', side: 'left' as const, electricalType: 'power_in' as const },
+                { number: '5', name: 'VOUT', side: 'right' as const, electricalType: 'power_out' as const },
+                { number: '2', name: 'GND', side: 'bottom' as const, electricalType: 'gnd' as const },
+              ],
+            },
+            {
+              ref: 'C1',
+              kind: 'capacitor' as const,
+              value: '10uF',
+              lcsc: 'C15850',
+              roleHint: 'decoupling' as const,
+              pins: [
+                { number: '1', name: '1', side: 'top' as const, electricalType: 'passive' as const },
+                { number: '2', name: '2', side: 'bottom' as const, electricalType: 'passive' as const },
+              ],
+            },
+          ],
+        },
+      ],
+      nets: [
+        { name: '+5V', kind: 'power' as const, connections: [{ ref: 'U1', pin: 'VIN' }] },
+        { name: '+3V3', kind: 'power' as const, connections: [{ ref: 'U1', pin: 'VOUT' }, { ref: 'C1', pin: '1' }] },
+        { name: 'GND', kind: 'gnd' as const, connections: [{ ref: 'U1', pin: 'GND' }, { ref: 'C1', pin: '2' }] },
+      ],
+    };
+
+    try {
+      g.SYS_Environment = { getEditorCurrentVersion: () => '4.1.128' };
+      g.DMT_SelectControl = {
+        getCurrentDocumentInfo: async () => ({ documentType: 1, uuid: 'sch-2pass', projectName: 'Test' }),
+      };
+      g.LIB_Device = {
+        search: async (q: string) => [{ uuid: `dev-${q}`, libraryUuid: 'lib-1', name: q, supplierId: q }],
+      };
+      g.SCH_PrimitiveComponent = {
+        getAll: async () =>
+          nativeComps.map((c) => ({
+            getState_PrimitiveId: () => c.id,
+            getState_Designator: () => c.designator,
+            getState_Name: () => c.name,
+            getState_X: () => c.x,
+            getState_Y: () => c.y,
+            getState_Rotation: () => c.rotation,
+            getState_SupplierId: () => c.supplierId,
+          })),
+        get: async (id: string) => {
+          const c = nativeComps.find((x) => x.id === id);
+          return c ? { getState_PrimitiveId: () => c.id, getState_X: () => c.x, getState_Y: () => c.y } : null;
+        },
+        create: async (dev: { uuid: string }, x: number, y: number, _sub?: string, rotation: number = 0) => {
+          const id = `p2-${seq++}`;
+          const lcsc = dev.uuid.replace(/^dev-/, '');
+          const makePin = (num: string, name: string, px: number, py: number, rot: number) => ({
+            getState_PrimitiveId: () => `${id}-p-${num}`,
+            getState_PinNumber: () => num,
+            getState_PinName: () => name,
+            getState_X: () => px,
+            getState_Y: () => py,
+            getState_Rotation: () => rot,
+          });
+          // Simulate oversized U1 (220x120) and C1 inverted at rot=90 (pin 1 below pin 2), corrected at rot=270!
+          const pins =
+            lcsc === 'C51118'
+              ? [
+                  makePin('1', 'VIN', x, y + 80, 180),
+                  makePin('5', 'VOUT', x + 220, y + 80, 0),
+                  makePin('2', 'GND', x + 110, y, 270),
+                ]
+              : rotation === 270
+                ? [makePin('1', '1', x, y + 40, 90), makePin('2', '2', x, y, 270)]
+                : [makePin('1', '1', x, y, 270), makePin('2', '2', x, y + 40, 90)];
+          nativeComps.push({ id, designator: '', name: '', supplierId: lcsc, x, y, rotation, pins });
+          return { getState_PrimitiveId: () => id };
+        },
+        modify: async (id: string, prop: Record<string, unknown>) => {
+          const c = nativeComps.find((x) => x.id === id);
+          if (c) {
+            if (typeof prop.designator === 'string') c.designator = prop.designator;
+            if (typeof prop.name === 'string') c.name = prop.name;
+          }
+        },
+        delete: async (ids: string | string[]) => {
+          const set = new Set(Array.isArray(ids) ? ids : [ids]);
+          for (let i = nativeComps.length - 1; i >= 0; i--) {
+            if (set.has(nativeComps[i].id)) nativeComps.splice(i, 1);
+          }
+        },
+        getAllPinsByPrimitiveId: async (id: string) => nativeComps.find((x) => x.id === id)?.pins ?? [],
+        createNetFlag: async (kind: string, net: string, x: number, y: number) => {
+          nativeFlags.push({ kind, net, x, y });
+          return { getState_PrimitiveId: () => `flag-${nativeFlags.length}` };
+        },
+      };
+      g.SCH_PrimitiveWire = {
+        getAll: async () => nativeWires.map((w) => ({ line: w.line, net: w.net })),
+        create: async (line: number[], net?: string) => {
+          nativeWires.push({ line, net });
+          return { getState_PrimitiveId: () => `wire-${nativeWires.length}` };
+        },
+      };
+      g.SCH_PrimitiveText = {
+        getAll: async () => [],
+        create: async () => ({ getState_PrimitiveId: () => 'txt-1' }),
+      };
+
+      const eda = resolveEdaRuntime();
+      const layout = layoutSchematic(bp);
+      const res = (await handleBridgeRequest(eda, 'schematic.apply_layout', {
+        blueprint: bp,
+        layout,
+      })) as {
+        placedComponents: number;
+        usedTwoPassRelayout: boolean;
+        yAxis: string;
+      };
+
+      expect(res.usedTwoPassRelayout).toBe(true);
+      expect(res.yAxis).toBe('up');
+      expect(res.placedComponents).toBe(2);
+      // C1 should have been flipped from 90 -> 270 so pin 1 (+3V3) is above pin 2 (GND)
+      const c1 = nativeComps.find((c) => c.designator === 'C1')!;
+      expect(c1.rotation).toBe(270);
+      expect(c1.pins[0].getState_Y()).toBeGreaterThan(c1.pins[1].getState_Y());
+    } finally {
+      Object.assign(g, prev);
+    }
+  });
 });

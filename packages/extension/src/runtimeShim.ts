@@ -116,6 +116,9 @@ export function resolveEdaRuntime(explicitEda?: EdaRuntime): EdaRuntime {
       ? { create: (...args) => schComp.createNetPort!(...args) }
       : netPortObj,
     sch_PrimitiveText: pickObj(roots, 'sch_PrimitiveText', 'SCH_PrimitiveText'),
+    sch_PrimitiveJunction: pickObj(roots, 'sch_PrimitiveJunction', 'SCH_PrimitiveJunction'),
+    sch_PrimitiveNoConnect: pickObj(roots, 'sch_PrimitiveNoConnect', 'SCH_PrimitiveNoConnect'),
+    sch_PrimitiveLine: pickObj(roots, 'sch_PrimitiveLine', 'SCH_PrimitiveLine'),
     sch_Drc: pickObj(roots, 'sch_Drc', 'SCH_Drc'),
     pcb_Drc: pickObj(roots, 'pcb_Drc', 'PCB_Drc'),
     sch_ManufactureData: pickObj(

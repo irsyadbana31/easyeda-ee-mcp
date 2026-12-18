@@ -43,5 +43,41 @@ export function runLayoutLint(layout: LayoutResult): VerificationDiagnostic[] {
     });
   }
 
+  if (metrics.wireBodyCollisions > 0) {
+    diagnostics.push({
+      code: 'LAYOUT_WIRE_THROUGH_BODY',
+      severity: 'error',
+      category: 'layout',
+      message: `Detected ${metrics.wireBodyCollisions} wire segment(s) passing through component bodies.`,
+    });
+  }
+
+  if (metrics.fourWayJunctions > 0) {
+    diagnostics.push({
+      code: 'LAYOUT_FOUR_WAY_JUNCTION',
+      severity: 'error',
+      category: 'layout',
+      message: `Detected ${metrics.fourWayJunctions} ambiguous 4-way (+) wire junction(s); stagger into 3-way T-junctions.`,
+    });
+  }
+
+  if (metrics.sheetOverflows > 0) {
+    diagnostics.push({
+      code: 'LAYOUT_SHEET_OVERFLOW',
+      severity: 'error',
+      category: 'layout',
+      message: `Detected ${metrics.sheetOverflows} block(s) overflowing sheet margins or title-block keepout.`,
+    });
+  }
+
+  if (metrics.isolatedPassiveIslands >= 3) {
+    diagnostics.push({
+      code: 'LAYOUT_PIN_STUB_SOUP',
+      severity: 'error',
+      category: 'layout',
+      message: `Detected ${metrics.isolatedPassiveIslands} isolated 2-pin passive island(s) with net-label stubs on both pins.`,
+    });
+  }
+
   return diagnostics;
 }

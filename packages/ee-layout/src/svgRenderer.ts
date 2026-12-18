@@ -161,17 +161,24 @@ function renderPowerSymbol(sym: PowerSymbol): string {
 }
 
 function renderNetLabel(lbl: NetLabel): string {
+  const w = Math.max(46, Math.round(lbl.net.length * 6.5) + 12);
   if (lbl.direction === 'right') {
+    const x0 = lbl.x;
+    const pts = `${x0},${lbl.y} ${x0 + 7},${lbl.y - 8} ${x0 + w + 7},${lbl.y - 8} ${x0 + w + 7},${lbl.y + 8} ${x0 + 7},${lbl.y + 8}`;
     return [
       `<g class="net-label">`,
-      `  <text x="${lbl.x + 6}" y="${lbl.y - 4}" font-size="9.5" font-weight="600" fill="#15803d" text-anchor="start">${esc(lbl.net)}</text>`,
+      `  <polygon points="${pts}" fill="#f0fdf4" stroke="#15803d" stroke-width="1.1" />`,
+      `  <text x="${x0 + 10}" y="${lbl.y + 3}" font-size="9" font-weight="600" fill="#15803d" text-anchor="start">${esc(lbl.net)}</text>`,
       `</g>`,
     ].join('\n');
   }
 
+  const x0 = lbl.x;
+  const pts = `${x0},${lbl.y} ${x0 - 7},${lbl.y - 8} ${x0 - w - 7},${lbl.y - 8} ${x0 - w - 7},${lbl.y + 8} ${x0 - 7},${lbl.y + 8}`;
   return [
     `<g class="net-label">`,
-    `  <text x="${lbl.x - 6}" y="${lbl.y - 4}" font-size="9.5" font-weight="600" fill="#15803d" text-anchor="end">${esc(lbl.net)}</text>`,
+    `  <polygon points="${pts}" fill="#f0fdf4" stroke="#15803d" stroke-width="1.1" />`,
+    `  <text x="${x0 - 10}" y="${lbl.y + 3}" font-size="9" font-weight="600" fill="#15803d" text-anchor="end">${esc(lbl.net)}</text>`,
     `</g>`,
   ].join('\n');
 }
@@ -284,6 +291,17 @@ export function renderSchematicSvg(layout: LayoutResult): string {
     lines.push(renderNetLabel(nl));
   }
   lines.push(`  </g>`);
+
+  // No-Connect 'X' markers
+  if (layout.noConnects.length > 0) {
+    lines.push(`  <g class="no-connects">`);
+    for (const nc of layout.noConnects) {
+      lines.push(
+        `    <path d="M ${nc.x - 4} ${nc.y - 4} L ${nc.x + 4} ${nc.y + 4} M ${nc.x - 4} ${nc.y + 4} L ${nc.x + 4} ${nc.y - 4}" stroke="#b91c1c" stroke-width="1.4" />`,
+      );
+    }
+    lines.push(`  </g>`);
+  }
 
   // Classic EasyEDA Pro Title Block
   lines.push(

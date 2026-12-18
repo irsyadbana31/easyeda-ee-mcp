@@ -1,7 +1,7 @@
 import { z } from 'zod';
+import { GRID_UNIT, snapToGrid } from './grid.js';
 
-/** 10 schematic units = 100 mil (EasyEDA Pro standard schematic grid). */
-export const GRID_UNIT = 10;
+export { GRID_UNIT, snapToGrid };
 
 export const PinSideSchema = z.enum(['left', 'right', 'top', 'bottom']);
 export type PinSide = z.infer<typeof PinSideSchema>;
@@ -14,6 +14,7 @@ export const PinElectricalTypeSchema = z.enum([
   'output',
   'bidirectional',
   'passive',
+  'nc',
 ]);
 export type PinElectricalType = z.infer<typeof PinElectricalTypeSchema>;
 
@@ -51,6 +52,10 @@ export const RoleHintSchema = z.enum([
   'pulldown',
   'series',
   'indicator',
+  'feedback',
+  'divider_top',
+  'divider_bottom',
+  'sense',
   'main',
 ]);
 export type RoleHint = z.infer<typeof RoleHintSchema>;
@@ -60,6 +65,7 @@ export const PinDefSchema = z.object({
   name: z.string().min(1),
   side: PinSideSchema,
   electricalType: PinElectricalTypeSchema,
+  noConnect: z.boolean().optional(),
 });
 export type PinDef = z.infer<typeof PinDefSchema>;
 
@@ -102,7 +108,7 @@ export const SchematicBlueprintSchema = z
     title: z.string().min(1),
     revision: z.string().min(1),
     author: z.string().optional(),
-    paper: z.enum(['A4', 'A3']).optional(),
+    paper: z.enum(['A4', 'A3', 'A2', 'auto']).optional(),
     gridUnit: z.number().int().positive().optional(),
     blocks: z.array(BlockDefSchema).min(1),
     nets: z.array(NetDefSchema),
@@ -148,12 +154,6 @@ export const SchematicBlueprintSchema = z
 
 export type SchematicBlueprint = z.infer<typeof SchematicBlueprintSchema>;
 
-/** Parse and validate an unknown input into a SchematicBlueprint. */
 export function parseBlueprint(input: unknown): SchematicBlueprint {
   return SchematicBlueprintSchema.parse(input);
-}
-
-/** Snap a numeric coordinate or dimension to the nearest grid multiple. */
-export function snapToGrid(value: number, grid: number = GRID_UNIT): number {
-  return Math.round(value / grid) * grid;
 }

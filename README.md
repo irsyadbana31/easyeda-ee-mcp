@@ -1,10 +1,10 @@
 # easyeda-ee-mcp
 
-EE-grade schematic layout engine, circuit verifier, 0-lock PCB/BOM multi-agent sidecar for `oaslananka/easyeda-mcp-pro` (`v1.30.2`), **16-tool MCP server** (`stdio`), and EasyEDA Pro V4 connector (`.eext`) — **MIT licensed**.
+EE-grade schematic layout engine, live EE quality auditor, circuit verifier, 0-lock PCB/BOM multi-agent sidecar for `oaslananka/easyeda-mcp-pro` (`v1.30.2`), **17-tool MCP server** (`stdio`), and EasyEDA Pro V4 connector (`.eext`) — **MIT licensed**.
 
-Instead of letting an LLM guess raw `(x, y)` coordinates (which produces overlapping wires and "AI-looking" spaghetti schematics), this project provides two complementary capabilities:
+Instead of letting an LLM guess raw `(x, y)` coordinates (which produces overlapping wires and "AI-looking" pin-stub soup), this project provides two complementary capabilities:
 
-1. **Semantic EE Schematic Engine (10 tools):** The AI emits a semantic **Schematic Blueprint** (functional blocks, verified parts, and nets — zero raw `(x, y)` coordinates). A deterministic 100-mil Electrical Engineering layout engine handles grid snapping, left-to-right signal flow, VCC-up / GND-down conventions, orthogonal routing, net labels, and anti-collision text placement, paired with ERC + EE circuit assertions before optional pin-exact write to EasyEDA Pro V4 via `.eext` (`ws://127.0.0.1:8765`).
+1. **Semantic EE Schematic Engine v2 + Live Quality Auditor (11 tools):** The AI emits a semantic **Schematic Blueprint** (functional blocks, verified parts, subcircuit `roleHint`s, and nets — zero raw `(x, y)` coordinates). A deterministic 100-mil Electrical Engineering layout engine handles multi-stage Left→Right signal flow, vertical voltage dividers, feedback bridges, ganged decoupling banks & IC GND collector buses, obstacle-aware orthogonal A* routing, `NoConnect` (`X`) flags, A4/A3/A2 sheet + title-block keepout, and 2-pass true-symbol `Y-up` placement in EasyEDA Pro 4.1.128. `ee_audit_live_schematic` scores any live or offline schematic (`0–100`, Grade `A–F`) against 11 EE drafting rules.
 2. **0-Lock Multi-Agent PCB/BOM Sidecar (6 tools):** Runs 100% offline/parallel alongside `oaslananka/easyeda-mcp-pro v1.30.2` (port `49620`) without touching the serial EasyEDA bridge. Closes live LCSC stock & schematic-value-vs-MPN mismatch checks, PCB DFM/EMC geometry lint, RAM patch simulation + conflict detection + `oaslananka` call compilation, crash-safe JSONL idempotency journaling, and on-disk `.epro` / 4-layer Gerber ZIP verification.
 
 ## Architecture
@@ -26,9 +26,9 @@ See also:
 - [docs/agy-parallel-oaslananka-playbook.md](./docs/agy-parallel-oaslananka-playbook.md) — Parallel multi-agent workflow alongside `oaslananka v1.30.2`.
 - [workflows/parallel_pcb_audit_patch.py](./workflows/parallel_pcb_audit_patch.py) — `run_workflow` script orchestrating 3 parallel specialist agents (`BOM_Protection_Agent`, `RF_EMC_Placement_Agent`, `Routing_DFM_Agent`).
 
-## MCP Tool Reference (16 Tools)
+## MCP Tool Reference (17 Tools)
 
-### Core EE Schematic Tools (10)
+### Core EE Schematic Tools (11)
 
 | # | Tool | Mode | Description |
 | :--- | :--- | :--- | :--- |
@@ -42,6 +42,7 @@ See also:
 | 8 | `ee_apply_schematic` | `.eext` Bridge | Verify + layout + write `SchematicBlueprint` to live EasyEDA Pro (`confirmWrite=true`, 0 errors required). |
 | 9 | `ee_search_library` | `.eext` Bridge | Search components/devices in connected EasyEDA Pro / LCSC library. |
 | 10 | `ee_run_checks_and_export` | `.eext` Bridge | Run native EasyEDA ERC/DRC, save, or export BOM/Gerber/Netlist/PDF (`confirmAction=true` for save/export). |
+| 11 | `ee_audit_live_schematic` | Offline / `.eext` | Score a live EasyEDA schematic (or offline snapshot) `0–100` (Grade `A–F`) against 11 EE drafting rules (pin-stub soup, horizontal power passives, IC GND label walls, NC net shorts, collisions, sheet/title-block overflow). |
 
 ### Multi-Agent PCB & BOM Sidecar Tools (6)
 

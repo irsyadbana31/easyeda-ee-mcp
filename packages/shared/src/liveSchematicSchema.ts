@@ -1,0 +1,89 @@
+import { z } from 'zod';
+
+const RectSchema = z.object({
+  x: z.number(),
+  y: z.number(),
+  width: z.number(),
+  height: z.number(),
+});
+
+export const LivePinSchema = z.object({
+  number: z.string(),
+  name: z.string(),
+  x: z.number(),
+  y: z.number(),
+  rotation: z.number().optional(),
+  side: z.enum(['left', 'right', 'top', 'bottom']).optional(),
+  noConnect: z.boolean().optional(),
+});
+
+export const LiveComponentSchema = z.object({
+  primitiveId: z.string().optional(),
+  ref: z.string(),
+  value: z.string(),
+  lcsc: z.string().optional(),
+  x: z.number(),
+  y: z.number(),
+  rotation: z.number().optional(),
+  bbox: RectSchema.optional(),
+  refBBox: RectSchema.optional(),
+  valueBBox: RectSchema.optional(),
+  pins: z.array(LivePinSchema),
+});
+
+export const LiveWireSchema = z.object({
+  points: z.array(z.number()),
+  net: z.string().optional(),
+});
+
+export const LiveNetFlagSchema = z.object({
+  kind: z.enum(['power', 'gnd']),
+  net: z.string(),
+  x: z.number(),
+  y: z.number(),
+  rotation: z.number().optional(),
+});
+
+export const LiveNetPortSchema = z.object({
+  net: z.string(),
+  x: z.number(),
+  y: z.number(),
+  direction: z.enum(['left', 'right']).optional(),
+  rotation: z.number().optional(),
+  bbox: RectSchema.optional(),
+});
+
+export const LiveTextSchema = z.object({
+  text: z.string(),
+  x: z.number(),
+  y: z.number(),
+  bbox: RectSchema.optional(),
+});
+
+export const LiveSchematicSnapshotSchema = z.object({
+  sheet: z
+    .object({
+      paper: z.enum(['A4', 'A3', 'A2']).optional(),
+      width: z.number().positive(),
+      height: z.number().positive(),
+      originX: z.number().optional(),
+      originY: z.number().optional(),
+      yAxis: z.enum(['up', 'down']).optional(),
+    })
+    .optional(),
+  capabilities: z
+    .object({
+      hasNetFlags: z.boolean(),
+      hasNetPorts: z.boolean(),
+      hasTexts: z.boolean(),
+      hasSheetInfo: z.boolean(),
+    })
+    .optional(),
+  components: z.array(LiveComponentSchema),
+  wires: z.array(LiveWireSchema),
+  netFlags: z.array(LiveNetFlagSchema),
+  netPorts: z.array(LiveNetPortSchema),
+  texts: z.array(LiveTextSchema),
+  junctions: z.array(z.object({ x: z.number(), y: z.number() })).optional(),
+  noConnects: z.array(z.object({ x: z.number(), y: z.number() })).optional(),
+});

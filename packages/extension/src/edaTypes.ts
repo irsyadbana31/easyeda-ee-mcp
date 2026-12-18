@@ -98,6 +98,7 @@ export interface EdaRuntime {
     delete?(ids: string | string[]): Promise<unknown>;
   };
   sch_PrimitiveNetFlag?: {
+    getAll?(): Promise<unknown[]>;
     create?(
       identification: 'Power' | 'Ground',
       net: string,
@@ -105,8 +106,10 @@ export interface EdaRuntime {
       y: number,
       rotation?: number,
     ): Promise<unknown>;
+    delete?(ids: string | string[]): Promise<unknown>;
   };
   sch_PrimitiveNetPort?: {
+    getAll?(): Promise<unknown[]>;
     create?(
       type: string,
       net: string,
@@ -114,14 +117,31 @@ export interface EdaRuntime {
       y: number,
       rotation?: number,
     ): Promise<unknown>;
+    delete?(ids: string | string[]): Promise<unknown>;
   };
   sch_PrimitiveText?: {
+    getAll?(): Promise<unknown[]>;
     create?(
       x: number,
       y: number,
       content: string,
       rotation?: number,
     ): Promise<unknown>;
+    delete?(ids: string | string[]): Promise<unknown>;
+  };
+  sch_PrimitiveJunction?: {
+    getAll?(): Promise<unknown[]>;
+    create?(x: number, y: number): Promise<unknown>;
+    delete?(ids: string | string[]): Promise<unknown>;
+  };
+  sch_PrimitiveNoConnect?: {
+    getAll?(): Promise<unknown[]>;
+    create?(x: number, y: number): Promise<unknown>;
+    delete?(ids: string | string[]): Promise<unknown>;
+  };
+  sch_PrimitiveLine?: {
+    getAll?(): Promise<unknown[]>;
+    create?(line: number[]): Promise<unknown>;
     delete?(ids: string | string[]): Promise<unknown>;
   };
   sch_Drc?: {

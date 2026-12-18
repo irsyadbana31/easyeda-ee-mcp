@@ -5,6 +5,7 @@ import type {
   PowerSymbol,
   Rect,
   TextPlacement,
+  WireSegment,
 } from '@easyeda-ee-mcp/shared';
 
 export function rectsOverlap(a: Rect, b: Rect, padding: number = 0): boolean {
@@ -16,24 +17,43 @@ export function rectsOverlap(a: Rect, b: Rect, padding: number = 0): boolean {
   );
 }
 
-export function powerSymbolBBox(ps: PowerSymbol): Rect {
+export function powerSymbolBBox(ps: PowerSymbol, yAxis: 'down' | 'up' = 'down'): Rect {
   if (ps.kind === 'vcc') {
     const w = Math.max(32, Math.round(ps.net.length * 6.5) + 8);
-    return { x: ps.x - w / 2, y: ps.y - 24, width: w, height: 24 };
+    return yAxis === 'up'
+      ? { x: ps.x - w / 2, y: ps.y, width: w, height: 24 }
+      : { x: ps.x - w / 2, y: ps.y - 24, width: w, height: 24 };
   }
-  return { x: ps.x - 14, y: ps.y, width: 28, height: 28 };
+  return yAxis === 'up'
+    ? { x: ps.x - 14, y: ps.y - 28, width: 28, height: 28 }
+    : { x: ps.x - 14, y: ps.y, width: 28, height: 28 };
 }
 
 export function netLabelBBox(nl: NetLabel): Rect {
-  const w = Math.max(50, Math.round(nl.net.length * 6.5) + 12);
+  const w = Math.max(50, Math.round(nl.net.length * 6.5) + 14);
   if (nl.direction === 'right') {
-    return { x: nl.x + 2, y: nl.y - 15, width: w, height: 18 };
+    return { x: nl.x + 2, y: nl.y - 9, width: w, height: 18 };
   }
-  return { x: nl.x - 2 - w, y: nl.y - 15, width: w, height: 18 };
+  return { x: nl.x - 2 - w, y: nl.y - 9, width: w, height: 18 };
 }
 
-export function blockHeaderBBox(b: BlockFrame): Rect {
-  return { x: b.rect.x, y: b.rect.y, width: b.rect.width, height: 38 };
+export function blockHeaderBBox(b: BlockFrame, yAxis: 'down' | 'up' = 'down'): Rect {
+  return yAxis === 'up'
+    ? { x: b.rect.x, y: b.rect.y + b.rect.height - 38, width: b.rect.width, height: 38 }
+    : { x: b.rect.x, y: b.rect.y, width: b.rect.width, height: 38 };
+}
+
+function wireBBox(w: WireSegment): Rect {
+  const minX = Math.min(w.x1, w.x2);
+  const minY = Math.min(w.y1, w.y2);
+  const maxX = Math.max(w.x1, w.x2);
+  const maxY = Math.max(w.y1, w.y2);
+  return {
+    x: minX - 2,
+    y: minY - 2,
+    width: Math.max(4, maxX - minX + 4),
+    height: Math.max(4, maxY - minY + 4),
+  };
 }
 
 function makeTextPlacement(
@@ -68,13 +88,16 @@ export function placeLabels(
   powerSymbols: PowerSymbol[],
   netLabels: NetLabel[],
   blocks: BlockFrame[],
+  wires: WireSegment[] = [],
+  yAxis: 'down' | 'up' = 'down',
 ): { labelCollisions: number } {
   const bodies = components.map((c) => c.body);
   const staticObstacles: Rect[] = [
     ...bodies,
-    ...powerSymbols.map(powerSymbolBBox),
+    ...powerSymbols.map((p) => powerSymbolBBox(p, yAxis)),
     ...netLabels.map(netLabelBBox),
-    ...blocks.map(blockHeaderBBox),
+    ...blocks.map((b) => blockHeaderBBox(b, yAxis)),
+    ...wires.map(wireBBox),
   ];
   const placedLabelRects: Rect[] = [];
 
@@ -84,7 +107,6 @@ export function placeLabels(
     let valCandidates: Array<{ x: number; y: number; anchor: 'start' | 'middle' | 'end' }>;
 
     if (comp.kind === 'ic' || comp.kind === 'connector' || comp.pins.length > 2) {
-      // EasyEDA Pro style: ref at top-left, value at bottom-left (away from centered VCC/GND)
       refCandidates = [
         { x: body.x, y: body.y - 6, anchor: 'start' },
         { x: body.x + body.width, y: body.y - 6, anchor: 'end' },
@@ -139,10 +161,9 @@ export function placeLabels(
           return tp;
         }
       }
-      // Systematic radial search around component body
       const base = candidates[0];
-      for (const dy of [14, -14, 28, -28, 42, -42]) {
-        for (const dx of [0, 30, -30, 60, -60]) {
+      for (const dy of [14, -14, 28, -28, 42, -42, 56, -56]) {
+        for (const dx of [0, 20, -20, 40, -40, 60, -60]) {
           const tp = makeTextPlacement(text, base.x + dx, base.y + dy, base.anchor);
           if (!hasCollision(tp.bbox, obs)) {
             return tp;
@@ -179,6 +200,7 @@ export function computeVisualOverlaps(
   powerSymbols: PowerSymbol[],
   netLabels: NetLabel[],
   blocks: BlockFrame[],
+  yAxis: 'down' | 'up' = 'down',
 ): number {
   const items: Array<{ id: string; r: Rect }> = [];
 
@@ -188,13 +210,13 @@ export function computeVisualOverlaps(
     items.push({ id: `${c.ref}.val`, r: c.valueLabel.bbox });
   }
   for (const ps of powerSymbols) {
-    items.push({ id: `pwr:${ps.net}@${ps.x},${ps.y}`, r: powerSymbolBBox(ps) });
+    items.push({ id: `pwr:${ps.net}@${ps.x},${ps.y}`, r: powerSymbolBBox(ps, yAxis) });
   }
   for (const nl of netLabels) {
     items.push({ id: `lbl:${nl.net}@${nl.x},${nl.y}`, r: netLabelBBox(nl) });
   }
   for (const b of blocks) {
-    items.push({ id: `hdr:${b.id}`, r: blockHeaderBBox(b) });
+    items.push({ id: `hdr:${b.id}`, r: blockHeaderBBox(b, yAxis) });
   }
 
   let overlaps = 0;
