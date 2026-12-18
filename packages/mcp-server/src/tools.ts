@@ -4,11 +4,16 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import {
   LiveSchematicSnapshotSchema,
+  PcbBatchOpSchema,
   SchematicBlueprintSchema,
   parseBlueprint,
+  type IndexedPcbBatchOp,
   type LiveSchematicSnapshot,
+  type PcbBatchApplyResult,
+  type PcbBatchOpResult,
   type SchematicBlueprint,
 } from '@easyeda-ee-mcp/shared';
+import { IdempotencyJournal, computeStepHash } from '@easyeda-ee-mcp/sidecar';
 import { layoutSchematic, renderSchematicSvg } from '@easyeda-ee-mcp/ee-layout';
 import {
   auditLiveSchematic,
@@ -468,6 +473,128 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
           maxStubSoupRatio,
         });
         return jsonResult(report);
+      } catch (err) {
+        return formatErrorResult(err);
+      }
+    },
+  );
+
+  // 18. ee_batch_pcb_ops
+  server.registerTool(
+    'ee_batch_pcb_ops',
+    {
+      description:
+        'Execute up to 1000 PCB operations (move_component, delete_primitives, add_track, add_via, add_text, modify_text, rebuild_pours, drc, save) in a single transactional batch inside EasyEDA Pro with optional JSONL IdempotencyJournal resume and automatic rollback on failure.',
+      inputSchema: {
+        ops: z.array(PcbBatchOpSchema).min(1).max(1000),
+        confirmWrite: z.boolean(),
+        stopOnError: z.boolean().optional(),
+        rollbackOnError: z.boolean().optional(),
+        journalPath: z.string().min(1).optional(),
+        boardUuid: z.string().min(1).optional(),
+        batchId: z.string().min(1).optional(),
+      },
+    },
+    async ({
+      ops,
+      confirmWrite,
+      stopOnError,
+      rollbackOnError,
+      journalPath,
+      boardUuid,
+      batchId,
+    }) => {
+      try {
+        if (!confirmWrite) {
+          return jsonResult(
+            {
+              ok: false,
+              applied: false,
+              reason: 'CONFIRM_WRITE_REQUIRED',
+              message: 'Set confirmWrite=true to execute ee_batch_pcb_ops.',
+            },
+            true,
+          );
+        }
+
+        const useJournal = Boolean(journalPath && boardUuid);
+        const journal = useJournal ? new IdempotencyJournal(journalPath!) : null;
+        const prefix = batchId ?? 'pcb-batch';
+
+        const skippedResults: PcbBatchOpResult[] = [];
+        const pendingOps: IndexedPcbBatchOp[] = [];
+        const opHashByIndex = new Map<number, string>();
+
+        for (let i = 0; i < ops.length; i++) {
+          const op = ops[i];
+          if (journal && boardUuid) {
+            const opHash = computeStepHash(boardUuid, `${prefix}:${i}`, op as Record<string, unknown>);
+            opHashByIndex.set(i, opHash);
+            if (journal.isCommitted(opHash)) {
+              skippedResults.push({
+                index: i,
+                op: op.op,
+                status: 'skipped_committed',
+                detail: 'already committed in journal',
+                durationMs: 0,
+              });
+              continue;
+            }
+          }
+          pendingOps.push({ index: i, op });
+        }
+
+        if (pendingOps.length === 0) {
+          const allSkipped: PcbBatchApplyResult = {
+            ok: true,
+            applied: true,
+            totalOps: ops.length,
+            executedCount: 0,
+            okCount: 0,
+            skippedCount: skippedResults.length,
+            failedCount: 0,
+            rolledBackCount: 0,
+            rollbackErrors: [],
+            totalDurationMs: 0,
+            results: skippedResults,
+          };
+          return jsonResult(allSkipped);
+        }
+
+        const remote = (await bridge.request(
+          'pcb.batch_apply',
+          {
+            ops: pendingOps,
+            stopOnError: stopOnError ?? true,
+            rollbackOnError: rollbackOnError ?? true,
+          },
+          120_000,
+        )) as PcbBatchApplyResult;
+
+        if (journal && boardUuid) {
+          const shouldCommitOk = remote.ok || (rollbackOnError === false && remote.rolledBackCount === 0);
+          for (const r of remote.results) {
+            const opHash = opHashByIndex.get(r.index);
+            if (!opHash) continue;
+            if (r.status === 'ok' && shouldCommitOk) {
+              journal.record(boardUuid, `${prefix}:${r.index}`, opHash, 'committed', r.detail);
+            } else if (r.status === 'failed') {
+              journal.record(boardUuid, `${prefix}:${r.index}`, opHash, 'failed', r.error);
+            }
+          }
+        }
+
+        const mergedResults = [...skippedResults, ...remote.results].sort(
+          (a, b) => a.index - b.index,
+        );
+        const finalReport: PcbBatchApplyResult = {
+          ...remote,
+          totalOps: ops.length,
+          skippedCount: skippedResults.length,
+          results: mergedResults,
+        };
+
+        return jsonResult(finalReport, !finalReport.ok);
       } catch (err) {
         return formatErrorResult(err);
       }

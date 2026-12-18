@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
@@ -63,12 +66,13 @@ describe('MCP Server & WebSocket Bridge Integration', () => {
     return ws;
   }
 
-  it('registers 17 focused MCP tools (11 core EE + 6 sidecar)', async () => {
+  it('registers 18 focused MCP tools (12 core EE + 6 sidecar)', async () => {
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
     expect(names).toEqual([
       'ee_apply_schematic',
       'ee_audit_live_schematic',
+      'ee_batch_pcb_ops',
       'ee_doctor',
       'ee_get_example_blueprint',
       'ee_layout_schematic',
@@ -85,6 +89,103 @@ describe('MCP Server & WebSocket Bridge Integration', () => {
       'sidecar_parse_jlcpcb_csvs',
       'sidecar_verify_disk_artifacts',
     ]);
+  });
+
+  it('guards ee_batch_pcb_ops with IdempotencyJournal and skips committed ops on resume', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'ee-batch-journal-'));
+    const journalPath = join(tmp, 'batch.jsonl');
+    const ws = await connectMockEasyEda();
+    const seenBatches: Array<Array<{ index: number; op: { op: string } }>> = [];
+    let failSecondOp = true;
+
+    ws.on('message', (raw) => {
+      const req = JSON.parse(raw.toString()) as BridgeRequest;
+      if (req.type === 'request' && req.method === 'pcb.batch_apply') {
+        const ops = (req.params?.ops ?? []) as Array<{ index: number; op: { op: string } }>;
+        seenBatches.push(ops);
+        const results = ops.map((item, pos) => {
+          if (failSecondOp && item.index === 1) {
+            return { index: item.index, op: item.op.op, status: 'failed', error: 'simulated fail', durationMs: 1 };
+          }
+          return { index: item.index, op: item.op.op, status: 'ok', primitiveId: `p-${pos}`, durationMs: 1 };
+        });
+        const failed = results.find((r) => r.status === 'failed');
+        ws.send(
+          JSON.stringify({
+            type: 'response',
+            id: req.id,
+            ok: true,
+            result: {
+              ok: !failed,
+              applied: true,
+              totalOps: ops.length,
+              executedCount: results.length,
+              okCount: results.filter((r) => r.status === 'ok').length,
+              skippedCount: 0,
+              failedCount: failed ? 1 : 0,
+              ...(failed ? { failedAtIndex: failed.index, failedOp: failed.op } : {}),
+              rolledBackCount: 0,
+              rollbackErrors: [],
+              totalDurationMs: 2,
+              results,
+            },
+          }),
+        );
+      }
+    });
+
+    try {
+      const batchOps = [
+        { op: 'add_track', net: 'GND', layer: 1, x1: 0, y1: 0, x2: 100, y2: 0, width: 10 },
+        { op: 'add_via', net: 'GND', x: 100, y: 0, holeDiameter: 12, diameter: 24 },
+      ];
+
+      // Run 1: op 0 commits, op 1 fails
+      const res1 = await client.callTool({
+        name: 'ee_batch_pcb_ops',
+        arguments: {
+          ops: batchOps,
+          confirmWrite: true,
+          rollbackOnError: false,
+          journalPath,
+          boardUuid: 'board-a',
+          batchId: 'run1',
+        },
+      });
+      expect(res1.isError).toBe(true);
+      const d1 = parseToolJson(res1) as { ok: boolean; okCount: number; failedCount: number };
+      expect(d1.ok).toBe(false);
+      expect(d1.okCount).toBe(1);
+      expect(d1.failedCount).toBe(1);
+      expect(seenBatches[0]).toHaveLength(2);
+
+      // Run 2 (resume): op 0 is skipped_committed, only op 1 is sent over bridge
+      failSecondOp = false;
+      const res2 = await client.callTool({
+        name: 'ee_batch_pcb_ops',
+        arguments: {
+          ops: batchOps,
+          confirmWrite: true,
+          rollbackOnError: false,
+          journalPath,
+          boardUuid: 'board-a',
+          batchId: 'run1',
+        },
+      });
+      expect(res2.isError).toBeFalsy();
+      const d2 = parseToolJson(res2) as {
+        ok: boolean;
+        skippedCount: number;
+        results: Array<{ index: number; status: string }>;
+      };
+      expect(d2.ok).toBe(true);
+      expect(d2.skippedCount).toBe(1);
+      expect(seenBatches[1]).toHaveLength(1);
+      expect(seenBatches[1][0].index).toBe(1);
+      expect(d2.results.map((r) => r.status)).toEqual(['skipped_committed', 'ok']);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
   it('audits schematic snapshots offline via ee_audit_live_schematic', async () => {

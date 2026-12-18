@@ -1,6 +1,6 @@
 # easyeda-ee-mcp
 
-EE-grade schematic layout engine, live EE quality auditor, circuit verifier, 0-lock PCB/BOM multi-agent sidecar for `oaslananka/easyeda-mcp-pro` (`v1.30.2`), **17-tool MCP server** (`stdio`), and EasyEDA Pro V4 connector (`.eext`) — **MIT licensed**.
+EE-grade schematic layout engine, live EE quality auditor, circuit verifier, transactional batch PCB engine, 0-lock PCB/BOM multi-agent sidecar for `oaslananka/easyeda-mcp-pro` (`v1.30.2`), **18-tool MCP server** (`stdio`), and EasyEDA Pro V4 connector (`.eext`) — **MIT licensed**.
 
 Instead of letting an LLM guess raw `(x, y)` coordinates (which produces overlapping wires and "AI-looking" pin-stub soup), this project provides two complementary capabilities:
 
@@ -26,9 +26,9 @@ See also:
 - [docs/agy-parallel-oaslananka-playbook.md](./docs/agy-parallel-oaslananka-playbook.md) — Parallel multi-agent workflow alongside `oaslananka v1.30.2`.
 - [workflows/parallel_pcb_audit_patch.py](./workflows/parallel_pcb_audit_patch.py) — `run_workflow` script orchestrating 3 parallel specialist agents (`BOM_Protection_Agent`, `RF_EMC_Placement_Agent`, `Routing_DFM_Agent`).
 
-## MCP Tool Reference (17 Tools)
+## MCP Tool Reference (18 Tools)
 
-### Core EE Schematic Tools (11)
+### Core EE Schematic & Batch PCB Tools (12)
 
 | # | Tool | Mode | Description |
 | :--- | :--- | :--- | :--- |
@@ -43,6 +43,7 @@ See also:
 | 9 | `ee_search_library` | `.eext` Bridge | Search components/devices in connected EasyEDA Pro / LCSC library. |
 | 10 | `ee_run_checks_and_export` | `.eext` Bridge | Run native EasyEDA ERC/DRC, save, or export BOM/Gerber/Netlist/PDF (`confirmAction=true` for save/export). |
 | 11 | `ee_audit_live_schematic` | Offline / `.eext` | Score a live EasyEDA schematic (or offline snapshot) `0–100` (Grade `A–F`) against 11 EE drafting rules (pin-stub soup, horizontal power passives, IC GND label walls, NC net shorts, collisions, sheet/title-block overflow). |
+| 12 | `ee_batch_pcb_ops` | `.eext` Bridge | Execute up to 1,000 PCB operations (`move_component`, `delete_primitives`, `add_track`, `add_via`, `add_text`, `modify_text`, `rebuild_pours`, `drc`, `save`) in 1 transactional batch inside EasyEDA Pro (`120s` timeout) with LIFO rollback on failure and optional JSONL `IdempotencyJournal` resume. |
 
 ### Multi-Agent PCB & BOM Sidecar Tools (6)
 

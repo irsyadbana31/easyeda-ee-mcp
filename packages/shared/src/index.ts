@@ -5,3 +5,5 @@ export * from './verifierTypes.js';
 export * from './bridgeProtocol.js';
 export * from './liveSchematicTypes.js';
 export * from './liveSchematicSchema.js';
+export * from './pcbBatchTypes.js';
+export * from './pcbBatchSchema.js';

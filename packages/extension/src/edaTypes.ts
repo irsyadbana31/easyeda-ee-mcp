@@ -158,6 +158,63 @@ export interface EdaRuntime {
   pcb_Drc?: {
     check?(strict?: boolean, userInterface?: boolean): Promise<unknown>;
   };
+  pcb_PrimitiveComponent?: {
+    getAll?(): Promise<unknown[]>;
+    get?(id: string): Promise<unknown>;
+    modify?(id: string, prop: Record<string, unknown>): Promise<unknown>;
+    delete?(ids: string | string[]): Promise<unknown>;
+  };
+  pcb_PrimitiveLine?: {
+    getAll?(): Promise<unknown[]>;
+    create?(
+      net: string,
+      layer: number,
+      startX: number,
+      startY: number,
+      endX: number,
+      endY: number,
+      width: number,
+    ): Promise<unknown>;
+    delete?(ids: string | string[]): Promise<unknown>;
+  };
+  pcb_PrimitiveVia?: {
+    getAll?(): Promise<unknown[]>;
+    create?(
+      net: string,
+      x: number,
+      y: number,
+      holeDiameter: number,
+      diameter: number,
+    ): Promise<unknown>;
+    delete?(ids: string | string[]): Promise<unknown>;
+  };
+  pcb_PrimitiveString?: {
+    getAll?(): Promise<unknown[]>;
+    get?(id: string): Promise<unknown>;
+    create?(
+      layer: number,
+      x: number,
+      y: number,
+      text: string,
+      fontFamily?: string,
+      fontSize?: number,
+      lineWidth?: number,
+      align?: unknown,
+      rotation?: number,
+      mirror?: boolean,
+    ): Promise<unknown>;
+    modify?(id: string, prop: Record<string, unknown>): Promise<unknown>;
+    delete?(ids: string | string[]): Promise<unknown>;
+  };
+  pcb_PrimitivePour?: {
+    getAll?(): Promise<unknown[]>;
+    rebuildAll?(): Promise<unknown>;
+    delete?(ids: string | string[]): Promise<unknown>;
+  };
+  pcb_PrimitiveRegion?: {
+    getAll?(): Promise<unknown[]>;
+    delete?(ids: string | string[]): Promise<unknown>;
+  };
   sch_ManufactureData?: {
     getBomFile?(): Promise<unknown>;
     getNetlistFile?(): Promise<unknown>;

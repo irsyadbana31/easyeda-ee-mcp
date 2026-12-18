@@ -49,6 +49,7 @@ function buildStandaloneCjsBundle() {
     'shared/bridgeProtocol.js': transpileCjs(resolve(repoRoot, 'packages/shared/src/bridgeProtocol.ts')),
     'shared/layoutIr.js': transpileCjs(resolve(repoRoot, 'packages/shared/src/layoutIr.ts')),
     'shared/liveSchematicTypes.js': transpileCjs(resolve(repoRoot, 'packages/shared/src/liveSchematicTypes.ts')),
+    'shared/pcbBatchTypes.js': transpileCjs(resolve(repoRoot, 'packages/shared/src/pcbBatchTypes.ts')),
 
     'ee-layout/symbolGeometry.js': transpileCjs(resolve(repoRoot, 'packages/ee-layout/src/symbolGeometry.ts')),
     'ee-layout/subcircuitIdioms.js': transpileCjs(resolve(repoRoot, 'packages/ee-layout/src/subcircuitIdioms.ts')),
@@ -82,7 +83,8 @@ ${modEntries},
         require("shared/grid.js"),
         require("shared/bridgeProtocol.js"),
         require("shared/layoutIr.js"),
-        require("shared/liveSchematicTypes.js")
+        require("shared/liveSchematicTypes.js"),
+        require("shared/pcbBatchTypes.js")
       );
     },
     "@easyeda-ee-mcp/ee-layout": function (require, module, exports) {

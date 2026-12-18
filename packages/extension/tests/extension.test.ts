@@ -788,4 +788,217 @@ describe('EasyEDA Pro V4 Extension & Full E2E Chain', () => {
       Object.assign(g, prev);
     }
   });
+
+  it('executes 20+ mixed PCB batch ops in 1 call and rolls back atomically on mid-batch failure', async () => {
+    const g = globalThis as Record<string, unknown>;
+    const prev = {
+      DMT_SelectControl: g.DMT_SelectControl,
+      DMT_EditorControl: g.DMT_EditorControl,
+      DMT_Pcb: g.DMT_Pcb,
+      PCB_Document: g.PCB_Document,
+      PCB_PrimitiveComponent: g.PCB_PrimitiveComponent,
+      PCB_PrimitiveLine: g.PCB_PrimitiveLine,
+      PCB_PrimitiveVia: g.PCB_PrimitiveVia,
+      PCB_PrimitiveString: g.PCB_PrimitiveString,
+      PCB_PrimitivePour: g.PCB_PrimitivePour,
+      PCB_Drc: g.PCB_Drc,
+    };
+
+    let activePcbUuid: string | null = null;
+    const comps = new Map<string, { id: string; designator: string; x: number; y: number; rotation: number; layer: number }>([
+      ['comp-d4', { id: 'comp-d4', designator: 'D4', x: 220, y: 366, rotation: 0, layer: 1 }],
+      ['comp-c19', { id: 'comp-c19', designator: 'C19', x: 3180, y: 1440, rotation: 0, layer: 1 }],
+    ]);
+    const tracks = new Map<string, { id: string; net: string }>();
+    const vias = new Map<string, { id: string; net: string }>();
+    const texts = new Map<string, { id: string; text: string; mirror: boolean }>([
+      ['txt-rev', { id: 'txt-rev', text: 'Rev v5.3', mirror: true }],
+    ]);
+    let seq = 1;
+    let poursRebuilt = 0;
+    let savedCount = 0;
+    let failVia = false;
+
+    try {
+      g.DMT_SelectControl = {
+        getCurrentDocumentInfo: async () =>
+          activePcbUuid ? { documentType: 3, uuid: activePcbUuid, projectName: 'LapTimer-PCB' } : null,
+      };
+      g.DMT_Pcb = { getAllPcbsInfo: async () => [{ uuid: 'pcb-doc-1' }] };
+      g.PCB_Document = class {
+        static async save() {
+          savedCount++;
+          return true;
+        }
+      };
+      g.DMT_EditorControl = {
+        openDocument: async (uuid: string) => {
+          activePcbUuid = uuid;
+          return true;
+        },
+      };
+      g.PCB_PrimitiveComponent = {
+        getAll: async () =>
+          Array.from(comps.values()).map((c) => ({
+            getState_PrimitiveId: () => c.id,
+            getState_Designator: () => c.designator,
+            getState_X: () => c.x,
+            getState_Y: () => c.y,
+            getState_Rotation: () => c.rotation,
+            getState_Layer: () => c.layer,
+          })),
+        get: async (id: string) => {
+          const c = comps.get(id);
+          return c
+            ? {
+                getState_PrimitiveId: () => c.id,
+                getState_X: () => c.x,
+                getState_Y: () => c.y,
+                getState_Rotation: () => c.rotation,
+                getState_Layer: () => c.layer,
+              }
+            : null;
+        },
+        modify: async (id: string, prop: Record<string, unknown>) => {
+          const c = comps.get(id);
+          if (!c) return false;
+          if (typeof prop.x === 'number') c.x = prop.x;
+          if (typeof prop.y === 'number') c.y = prop.y;
+          if (typeof prop.rotation === 'number') c.rotation = prop.rotation;
+          if (typeof prop.layer === 'number') c.layer = prop.layer;
+          return true;
+        },
+      };
+      g.PCB_PrimitiveLine = {
+        create: async (net: string) => {
+          const id = `trk-${seq++}`;
+          tracks.set(id, { id, net });
+          return { getState_PrimitiveId: () => id };
+        },
+        delete: async (ids: string | string[]) => {
+          for (const id of Array.isArray(ids) ? ids : [ids]) tracks.delete(id);
+          return true;
+        },
+      };
+      g.PCB_PrimitiveVia = {
+        create: async (net: string) => {
+          if (failVia) throw new Error('Via DRC clearance error');
+          const id = `via-${seq++}`;
+          vias.set(id, { id, net });
+          return { getState_PrimitiveId: () => id };
+        },
+        delete: async (ids: string | string[]) => {
+          for (const id of Array.isArray(ids) ? ids : [ids]) vias.delete(id);
+          return true;
+        },
+      };
+      g.PCB_PrimitiveString = {
+        get: async (id: string) => {
+          const t = texts.get(id);
+          return t ? { getState_Text: () => t.text, getState_Mirror: () => t.mirror } : null;
+        },
+        create: async (_l: number, _x: number, _y: number, text: string, _f?: string, _fs?: number, _lw?: number, _a?: unknown, _rot?: number, mirror: boolean = false) => {
+          const id = `txt-${seq++}`;
+          texts.set(id, { id, text, mirror });
+          return { getState_PrimitiveId: () => id };
+        },
+        modify: async (id: string, prop: Record<string, unknown>) => {
+          const t = texts.get(id);
+          if (!t) return false;
+          if (typeof prop.text === 'string') t.text = prop.text;
+          if (typeof prop.mirror === 'boolean') t.mirror = prop.mirror;
+          return true;
+        },
+        delete: async (ids: string | string[]) => {
+          for (const id of Array.isArray(ids) ? ids : [ids]) texts.delete(id);
+          return true;
+        },
+      };
+      g.PCB_PrimitivePour = {
+        rebuildAll: async () => {
+          poursRebuilt++;
+          return true;
+        },
+      };
+      g.PCB_Drc = {
+        check: async () => ({ passed: true, errorCount: 0 }),
+      };
+
+      const eda = resolveEdaRuntime();
+
+      // 1. Happy path: 20 mixed PCB operations in a single batch call
+      const happyOps: Array<Record<string, unknown>> = [
+        { op: 'move_component', ref: 'D4', x: 500, y: 215, rotation: 0 },
+        { op: 'move_component', ref: 'C19', x: 3235, y: 1320, rotation: 0 },
+        { op: 'modify_text', id: 'txt-rev', text: 'Rev v5.4', mirror: false },
+        { op: 'add_text', layer: 4, x: 1500, y: 500, text: 'KART ID: [____]', mirror: false },
+        ...Array.from({ length: 10 }, (_, k) => ({
+          op: 'add_track',
+          net: 'USB_DP',
+          layer: 1,
+          x1: 400 + k * 10,
+          y1: 200,
+          x2: 410 + k * 10,
+          y2: 200,
+          width: 9,
+        })),
+        ...Array.from({ length: 3 }, (_, k) => ({
+          op: 'add_via',
+          net: 'GND',
+          x: 500 + k * 20,
+          y: 250,
+          holeDiameter: 12,
+          diameter: 24,
+        })),
+        { op: 'rebuild_pours' },
+        { op: 'drc', strict: false, failOnViolations: true },
+        { op: 'save' },
+      ];
+
+      const res1 = (await handleBridgeRequest(eda, 'pcb.batch_apply', { ops: happyOps })) as {
+        ok: boolean;
+        okCount: number;
+        rolledBackCount: number;
+      };
+      expect(activePcbUuid).toBe('pcb-doc-1');
+      expect(res1.ok).toBe(true);
+      expect(res1.okCount).toBe(20);
+      expect(res1.rolledBackCount).toBe(0);
+      expect(comps.get('comp-d4')!.x).toBe(500);
+      expect(texts.get('txt-rev')!.mirror).toBe(false);
+      expect(poursRebuilt).toBe(1);
+      expect(savedCount).toBe(1);
+      expect(tracks.size).toBe(10);
+      expect(vias.size).toBe(3);
+
+      // 2. Mid-batch failure -> automatic LIFO rollback restores D4 & deletes new track
+      failVia = true;
+      const failRes = (await handleBridgeRequest(eda, 'pcb.batch_apply', {
+        ops: [
+          { op: 'move_component', ref: 'D4', x: 999, y: 888, rotation: 90 },
+          { op: 'add_track', net: 'TEMP', layer: 1, x1: 0, y1: 0, x2: 10, y2: 0, width: 10 },
+          { op: 'add_via', net: 'TEMP', x: 10, y: 0, holeDiameter: 12, diameter: 24 },
+          { op: 'save' },
+        ],
+        stopOnError: true,
+        rollbackOnError: true,
+      })) as {
+        ok: boolean;
+        applied: boolean;
+        failedAtIndex: number;
+        rolledBackCount: number;
+      };
+      expect(failRes.ok).toBe(false);
+      expect(failRes.applied).toBe(false);
+      expect(failRes.failedAtIndex).toBe(2);
+      expect(failRes.rolledBackCount).toBe(2);
+      // D4 restored to (500, 215, 0), temp track deleted, save NOT called again
+      expect(comps.get('comp-d4')!.x).toBe(500);
+      expect(comps.get('comp-d4')!.rotation).toBe(0);
+      expect(tracks.size).toBe(10);
+      expect(savedCount).toBe(1);
+    } finally {
+      Object.assign(g, prev);
+    }
+  });
 });
