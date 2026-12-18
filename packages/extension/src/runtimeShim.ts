@@ -1,0 +1,125 @@
+import type { EdaRuntime } from './edaTypes.js';
+
+function pickObj<T = Record<string, unknown>>(
+  roots: unknown[],
+  ...names: string[]
+): T | undefined {
+  for (const root of roots) {
+    if (!root || typeof root !== 'object') continue;
+    const rec = root as Record<string, unknown>;
+    for (const name of names) {
+      const val = rec[name];
+      if (val && typeof val === 'object') {
+        return val as T;
+      }
+    }
+  }
+  return undefined;
+}
+
+function mapToastType(type?: string): string {
+  const enumObj = (globalThis as Record<string, unknown>).ESYS_ToastMessageType as
+    | Record<string, string>
+    | undefined;
+  if (enumObj) {
+    if (type === 'success' && typeof enumObj.SUCCESS === 'string') return enumObj.SUCCESS;
+    if (type === 'warn' && typeof enumObj.WARNING === 'string') return enumObj.WARNING;
+    if (type === 'error' && typeof enumObj.ERROR === 'string') return enumObj.ERROR;
+    if (typeof enumObj.INFO === 'string') return enumObj.INFO;
+  }
+  return type ?? 'info';
+}
+
+/**
+ * Resolve EasyEDA Pro runtime APIs across both `eda.<camelCase>` and
+ * EasyEDA Pro 4.1.128 uppercase globals (`SYS_WebSocket`, `SCH_PrimitiveComponent`, etc.).
+ */
+export function resolveEdaRuntime(explicitEda?: EdaRuntime): EdaRuntime {
+  const g = globalThis as Record<string, unknown>;
+  const roots: unknown[] = [explicitEda, g.eda, g];
+
+  const sysMessageObj = pickObj<NonNullable<EdaRuntime['sys_Message']>>(
+    roots,
+    'sys_Message',
+    'SYS_Message',
+  );
+  const toastObj = pickObj<{ showMessage?(msg: string, type?: string): void }>(
+    roots,
+    'sys_ToastMessage',
+    'SYS_ToastMessage',
+  );
+
+  const sysMessage: EdaRuntime['sys_Message'] =
+    sysMessageObj?.showToastMessage
+      ? sysMessageObj
+      : toastObj?.showMessage
+        ? {
+            showToastMessage: (msg: string, type?: string) =>
+              toastObj.showMessage!(msg, mapToastType(type)),
+          }
+        : undefined;
+
+  const schDoc = pickObj<{ save?(): Promise<boolean> }>(
+    roots,
+    'dmt_Schematic',
+    'DMT_Schematic',
+    'sch_Document',
+    'SCH_Document',
+  );
+  const pcbDoc = pickObj<{ save?(): Promise<boolean> }>(
+    roots,
+    'dmt_Pcb',
+    'DMT_Pcb',
+    'pcb_Document',
+    'PCB_Document',
+  );
+
+  const schComp = pickObj<
+    NonNullable<EdaRuntime['sch_PrimitiveComponent']> & {
+      createNetFlag?: NonNullable<EdaRuntime['sch_PrimitiveNetFlag']>['create'];
+      createNetPort?: NonNullable<EdaRuntime['sch_PrimitiveNetPort']>['create'];
+    }
+  >(roots, 'sch_PrimitiveComponent', 'SCH_PrimitiveComponent');
+
+  const netFlagObj = pickObj<NonNullable<EdaRuntime['sch_PrimitiveNetFlag']>>(
+    roots,
+    'sch_PrimitiveNetFlag',
+    'SCH_PrimitiveNetFlag',
+  );
+  const netPortObj = pickObj<NonNullable<EdaRuntime['sch_PrimitiveNetPort']>>(
+    roots,
+    'sch_PrimitiveNetPort',
+    'SCH_PrimitiveNetPort',
+  );
+
+  return {
+    sys_Environment: pickObj(roots, 'sys_Environment', 'SYS_Environment'),
+    sys_Message: sysMessage,
+    sys_WebSocket: pickObj(roots, 'sys_WebSocket', 'SYS_WebSocket'),
+    dmt_SelectControl: pickObj(roots, 'dmt_SelectControl', 'DMT_SelectControl'),
+    dmt_Schematic: schDoc,
+    dmt_Pcb: pcbDoc,
+    lib_Device: pickObj(roots, 'lib_Device', 'LIB_Device'),
+    sch_PrimitiveComponent: schComp,
+    sch_PrimitiveWire: pickObj(roots, 'sch_PrimitiveWire', 'SCH_PrimitiveWire'),
+    sch_PrimitiveNetFlag: schComp?.createNetFlag
+      ? { create: (...args) => schComp.createNetFlag!(...args) }
+      : netFlagObj,
+    sch_PrimitiveNetPort: schComp?.createNetPort
+      ? { create: (...args) => schComp.createNetPort!(...args) }
+      : netPortObj,
+    sch_PrimitiveText: pickObj(roots, 'sch_PrimitiveText', 'SCH_PrimitiveText'),
+    sch_Drc: pickObj(roots, 'sch_Drc', 'SCH_Drc'),
+    pcb_Drc: pickObj(roots, 'pcb_Drc', 'PCB_Drc'),
+    sch_ManufactureData: pickObj(
+      roots,
+      'sch_ManufactureData',
+      'SCH_ManufactureData',
+    ),
+    pcb_ManufactureData: pickObj(
+      roots,
+      'pcb_ManufactureData',
+      'PCB_ManufactureData',
+    ),
+  };
+}

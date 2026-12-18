@@ -426,11 +426,17 @@ export function inferComponentRole(
 export function estimateFootprintSizeMil(
   footprint?: string,
   ref?: string,
+  value?: string,
 ): { widthMil: number; heightMil: number; isThroughHole: boolean } {
   const fp = (footprint ?? '').trim().toUpperCase();
+  const val = (value ?? '').trim().toUpperCase();
   const isThroughHole =
     /\b(TH|THT|DIP|HDR|BNC|AXIAL|RADIAL|NPTH)\b/.test(fp) ||
     fp.includes('CONN-TH');
+
+  if ((fp.includes('ESP32') || val.includes('ESP32')) && (fp.includes('MINI') || val.includes('MINI'))) {
+    return { widthMil: 520, heightMil: 654, isThroughHole: false };
+  }
 
   // Parse metric Lx.y-Wx.y or LxW mm embedded in EasyEDA Pro footprint names
   const lwMatch = /L(\d+(?:\.\d+)?)[_-]W(\d+(?:\.\d+)?)/.exec(fp);
@@ -464,6 +470,7 @@ export function estimateFootprintSizeMil(
     [/SMB\b/, 220, 150],
     [/SMC\b/, 320, 240],
     [/TSSOP-?8/, 200, 260],
+    [/MSOP-?8/, 195, 195],
     [/E?SOP-?8|SOIC-?8/, 240, 200],
     [/SOIC-?16/, 400, 240],
     [/TO-?252|DPAK/, 270, 390],
@@ -474,6 +481,8 @@ export function estimateFootprintSizeMil(
   }
 
   if (ref && /^(FID|TP)/i.test(ref)) return { widthMil: 45, heightMil: 45, isThroughHole: false };
+  if (ref && /^SW\d/i.test(ref)) return { widthMil: 200, heightMil: 200, isThroughHole };
+  if (ref && /^RV\d/i.test(ref)) return { widthMil: 190, heightMil: 190, isThroughHole };
   return { widthMil: 80, heightMil: 50, isThroughHole };
 }
 
@@ -612,8 +621,8 @@ export function parseEasyEdaCsvToSnapshot(params: {
     const value = bom?.value || pnp?.device || 'UNKNOWN';
     const footprint = bom?.footprint || pnp?.footprint;
     const role = inferComponentRole(ref, value, footprint);
-    const size = estimateFootprintSizeMil(footprint, ref);
-    const dnp = bom ? bom.dnp : (pnp?.dnp ?? true);
+    const size = estimateFootprintSizeMil(footprint, ref, value);
+    const dnp = bom ? bom.dnp : bomByRef.size > 0 ? true : (pnp?.dnp ?? true);
 
     components.push({
       ref,

@@ -12,26 +12,44 @@ async function main() {
   );
 
   const authToken = process.env.EASYEDA_EE_WS_TOKEN || undefined;
+  const fallbackOnPortInUse = process.env.EASYEDA_EE_STRICT_PORT !== '1';
 
-  const bridge = new EasyEdaBridgeServer({ host, port, authToken });
+  const bridge = new EasyEdaBridgeServer({
+    host,
+    port,
+    authToken,
+    fallbackOnPortInUse,
+  });
   const bound = await bridge.start();
-  console.error(
-    `[easyeda-ee-mcp] WebSocket bridge listening on ws://${bound.host}:${bound.port}`,
-  );
+  const status = bridge.getStatus();
+  if (status.portConflictPort !== undefined) {
+    console.error(
+      `[easyeda-ee-mcp] Port ${status.portConflictPort} owned by primary session; running companion fallback on ws://${bound.host}:${bound.port}`,
+    );
+  } else {
+    console.error(
+      `[easyeda-ee-mcp] WebSocket bridge listening on ws://${bound.host}:${bound.port}`,
+    );
+  }
 
   const mcpServer = createMcpServer(bridge);
   const transport = new StdioServerTransport();
   await mcpServer.connect(transport);
   console.error('[easyeda-ee-mcp] MCP stdio transport connected');
 
+  let shuttingDown = false;
   const shutdown = async () => {
-    await mcpServer.close();
-    await bridge.stop();
+    if (shuttingDown) return;
+    shuttingDown = true;
+    await mcpServer.close().catch(() => {});
+    await bridge.stop().catch(() => {});
     process.exit(0);
   };
 
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+  process.stdin.on('end', () => void shutdown());
+  process.stdin.on('close', () => void shutdown());
+  process.on('SIGINT', () => void shutdown());
+  process.on('SIGTERM', () => void shutdown());
 }
 
 main().catch((err) => {

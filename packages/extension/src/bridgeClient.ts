@@ -155,25 +155,144 @@ export class ExtensionBridgeClient {
       return;
     }
 
-    // Native EasyEDA Pro sys_WebSocket path
+    // Native EasyEDA Pro sys_WebSocket.register path (with 4s connect timeout)
     const sysWs = this.eda.sys_WebSocket;
-    if (!sysWs?.register || !sysWs?.send) {
-      throw new Error('EasyEDA sys_WebSocket API unavailable');
+    if (sysWs?.register && sysWs?.send) {
+      try {
+        await new Promise<void>((resolve, reject) => {
+          let settled = false;
+          const timer = setTimeout(() => {
+            if (!settled) {
+              settled = true;
+              try {
+                sysWs.close?.(this.wsId);
+              } catch {
+                // ignore
+              }
+              reject(new Error(`Timed out connecting SYS_WebSocket to ${this.url}`));
+            }
+          }, 4000);
+
+          sysWs.register!(
+            this.wsId,
+            this.url,
+            (ev) => {
+              const data =
+                typeof ev === 'string'
+                  ? ev
+                  : ev && typeof ev === 'object' && 'data' in ev
+                    ? String((ev as { data: unknown }).data)
+                    : String(ev);
+              void this.onRawMessage(data, (d) => sysWs.send!(this.wsId, d));
+            },
+            () => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              this.connected = true;
+              void this.sendHello((d) => sysWs.send!(this.wsId, d)).then(
+                () => resolve(),
+                (err) => reject(err),
+              );
+            },
+          );
+        });
+        return;
+      } catch {
+        // Fall through to sysWs.create or globalThis.WebSocket
+      }
     }
 
-    await new Promise<void>((resolve) => {
-      sysWs.register!(
-        this.wsId,
-        this.url,
-        (ev) => {
-          void this.onRawMessage(ev.data, (d) => sysWs.send!(this.wsId, d));
-        },
-        () => {
+    // Tier 3: sysWs.create
+    if (sysWs?.create) {
+      await new Promise<void>((resolve, reject) => {
+        const sock = sysWs.create!(this.url);
+        this.socket = sock;
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            reject(new Error(`Timed out connecting sysWs.create to ${this.url}`));
+          }
+        }, 4000);
+
+        sock.onopen = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
           this.connected = true;
-          void this.sendHello((d) => sysWs.send!(this.wsId, d)).then(() => resolve());
-        },
-      );
-    });
+          void this.sendHello((d) => sock.send(d)).then(() => resolve(), reject);
+        };
+        sock.onmessage = (ev) => {
+          const data =
+            typeof ev === 'string'
+              ? ev
+              : ev && typeof ev === 'object' && 'data' in ev
+                ? String((ev as { data: unknown }).data)
+                : String(ev);
+          void this.onRawMessage(data, (d) => sock.send(d));
+        };
+        sock.onclose = () => {
+          this.connected = false;
+          this.socket = null;
+        };
+        sock.onerror = (err) => {
+          this.connected = false;
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            reject(err instanceof Error ? err : new Error(String(err)));
+          }
+        };
+      });
+      return;
+    }
+
+    // Tier 4: globalThis.WebSocket
+    const GlobalWs = (globalThis as { WebSocket?: new (url: string) => MinimalWebSocket }).WebSocket;
+    if (typeof GlobalWs === 'function') {
+      const ws = new GlobalWs(this.url);
+      this.socket = ws;
+      await new Promise<void>((resolve, reject) => {
+        const onOpen = () => {
+          this.connected = true;
+          void this.sendHello((d) => ws.send(d)).then(() => resolve(), reject);
+        };
+        const onMessage = (ev: unknown) => {
+          const data =
+            typeof ev === 'string'
+              ? ev
+              : ev && typeof ev === 'object' && 'data' in ev
+                ? String((ev as { data: unknown }).data)
+                : String(ev);
+          void this.onRawMessage(data, (d) => ws.send(d));
+        };
+        const onClose = () => {
+          this.connected = false;
+          this.socket = null;
+        };
+        const onError = (err: unknown) => {
+          this.connected = false;
+          reject(err instanceof Error ? err : new Error(String(err)));
+        };
+        if (ws.addEventListener) {
+          ws.addEventListener('open', onOpen);
+          ws.addEventListener('message', onMessage);
+          ws.addEventListener('close', onClose);
+          ws.addEventListener('error', onError);
+        } else if (ws.on) {
+          ws.on('open', onOpen);
+          ws.on('message', onMessage);
+          ws.on('close', onClose);
+          ws.on('error', onError);
+        } else {
+          reject(new Error('globalThis.WebSocket lacks event listeners'));
+        }
+      });
+      return;
+    }
+
+    throw new Error('EasyEDA SYS_WebSocket / sys_WebSocket API unavailable');
   }
 
   async reconnect(): Promise<void> {

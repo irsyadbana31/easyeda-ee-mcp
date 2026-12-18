@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
@@ -8,6 +11,7 @@ import { createMcpServer, EasyEdaBridgeServer } from '../../mcp-server/src/index
 import {
   ExtensionBridgeClient,
   handleBridgeRequest,
+  resolveEdaRuntime,
   type EdaComponentInfo,
   type EdaPinInfo,
   type EdaRuntime,
@@ -261,5 +265,59 @@ describe('EasyEDA Pro V4 Extension & Full E2E Chain', () => {
     expect(ercRes.ok).toBe(false);
     expect(ercRes.violationCount).toBe(2);
     expect(layout.components.length).toBe(19);
+  });
+
+  it('resolves EasyEDA 4.1.128 uppercase globals & uses collision-free eeMcp* menu handlers', async () => {
+    const extJsonPath = resolve(dirname(fileURLToPath(import.meta.url)), '../extension.json');
+    const manifest = JSON.parse(readFileSync(extJsonPath, 'utf8')) as {
+      allowExternalInteraction?: boolean;
+      headerMenus: Record<
+        string,
+        Array<{ id: string; menuItems: Array<{ id: string; registerFn: string }> }>
+      >;
+    };
+    expect(manifest.allowExternalInteraction).toBe(true);
+    const seenIds = new Set<string>();
+    for (const ctxMenus of Object.values(manifest.headerMenus)) {
+      for (const group of ctxMenus) {
+        expect(seenIds.has(group.id)).toBe(false);
+        seenIds.add(group.id);
+        for (const item of group.menuItems) {
+          expect(seenIds.has(item.id)).toBe(false);
+          seenIds.add(item.id);
+          expect(item.registerFn.startsWith('eeMcp')).toBe(true);
+        }
+      }
+    }
+
+    const g = globalThis as Record<string, unknown>;
+    expect(typeof g.eeMcpConnect).toBe('function');
+    expect(g.connect).toBeUndefined();
+
+    const prevWs = g.SYS_WebSocket;
+    const prevSch = g.SCH_PrimitiveComponent;
+    const prevDmt = g.DMT_SelectControl;
+    const prevEnv = g.SYS_Environment;
+    try {
+      g.SYS_WebSocket = { register: () => {}, send: () => {}, close: () => {} };
+      g.SCH_PrimitiveComponent = { createNetFlag: async () => ({ ok: true }) };
+      g.DMT_SelectControl = { getCurrentDocumentInfo: async () => ({ documentType: 1, projectName: 'Dummy' }) };
+      g.SYS_Environment = { getEditorCurrentVersion: () => '4.1.128' };
+
+      const shim = resolveEdaRuntime();
+      expect(shim.sys_WebSocket).toBeDefined();
+      expect(shim.sch_PrimitiveNetFlag?.create).toBeDefined();
+      const status = await handleBridgeRequest(shim, 'status.get') as {
+        easyedaVersion: string;
+        documentType: string;
+      };
+      expect(status.easyedaVersion).toBe('4.1.128');
+      expect(status.documentType).toBe('schematic');
+    } finally {
+      g.SYS_WebSocket = prevWs;
+      g.SCH_PrimitiveComponent = prevSch;
+      g.DMT_SelectControl = prevDmt;
+      g.SYS_Environment = prevEnv;
+    }
   });
 });

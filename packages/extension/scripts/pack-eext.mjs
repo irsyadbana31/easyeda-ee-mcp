@@ -48,6 +48,7 @@ function buildStandaloneCjsBundle() {
     resolve(repoRoot, 'packages/shared/src/bridgeProtocol.ts'),
   );
   const handlersCode = transpileCjs(resolve(extRoot, 'src/handlers.ts'));
+  const shimCode = transpileCjs(resolve(extRoot, 'src/runtimeShim.ts'));
   const clientCode = transpileCjs(resolve(extRoot, 'src/bridgeClient.ts'));
   const indexCode = transpileCjs(resolve(extRoot, 'src/index.ts'));
 
@@ -62,6 +63,9 @@ ${sharedCode}
     },
     "./handlers.js": function (require, module, exports) {
 ${handlersCode}
+    },
+    "./runtimeShim.js": function (require, module, exports) {
+${shimCode}
     },
     "./bridgeClient.js": function (require, module, exports) {
 ${clientCode}

@@ -18,41 +18,54 @@
   ],
   "activationEvents": {},
   "entry": "./dist/index",
+  "allowExternalInteraction": true,
   "dependentExtensions": {},
   "headerMenus": {
     "home": [
       {
-        "id": "easyeda-ee-mcp-bridge",
+        "id": "EeMcpBridgeHome",
         "title": "EE MCP Bridge",
         "menuItems": [
-          { "id": "connect", "title": "Connect", "registerFn": "connect" },
-          { "id": "reconnect", "title": "Reconnect", "registerFn": "reconnect" },
-          { "id": "disconnect", "title": "Disconnect", "registerFn": "disconnect" },
-          { "id": "show-status", "title": "Show Status", "registerFn": "showStatus" }
+          { "id": "EeMcpConnectHome", "title": "Connect", "registerFn": "eeMcpConnect" },
+          { "id": "EeMcpReconnectHome", "title": "Reconnect", "registerFn": "eeMcpReconnect" },
+          { "id": "EeMcpDisconnectHome", "title": "Disconnect", "registerFn": "eeMcpDisconnect" },
+          { "id": "EeMcpStatusHome", "title": "Show Status", "registerFn": "eeMcpShowStatus" }
         ]
       }
     ],
     "sch": [
       {
-        "id": "easyeda-ee-mcp-bridge",
+        "id": "EeMcpBridgeSch",
         "title": "EE MCP Bridge",
         "menuItems": [
-          { "id": "connect", "title": "Connect", "registerFn": "connect" },
-          { "id": "reconnect", "title": "Reconnect", "registerFn": "reconnect" },
-          { "id": "disconnect", "title": "Disconnect", "registerFn": "disconnect" },
-          { "id": "show-status", "title": "Show Status", "registerFn": "showStatus" }
+          { "id": "EeMcpConnectSch", "title": "Connect", "registerFn": "eeMcpConnect" },
+          { "id": "EeMcpReconnectSch", "title": "Reconnect", "registerFn": "eeMcpReconnect" },
+          { "id": "EeMcpDisconnectSch", "title": "Disconnect", "registerFn": "eeMcpDisconnect" },
+          { "id": "EeMcpStatusSch", "title": "Show Status", "registerFn": "eeMcpShowStatus" }
         ]
       }
     ],
     "pcb": [
       {
-        "id": "easyeda-ee-mcp-bridge",
+        "id": "EeMcpBridgePcb",
         "title": "EE MCP Bridge",
         "menuItems": [
-          { "id": "connect", "title": "Connect", "registerFn": "connect" },
-          { "id": "reconnect", "title": "Reconnect", "registerFn": "reconnect" },
-          { "id": "disconnect", "title": "Disconnect", "registerFn": "disconnect" },
-          { "id": "show-status", "title": "Show Status", "registerFn": "showStatus" }
+          { "id": "EeMcpConnectPcb", "title": "Connect", "registerFn": "eeMcpConnect" },
+          { "id": "EeMcpReconnectPcb", "title": "Reconnect", "registerFn": "eeMcpReconnect" },
+          { "id": "EeMcpDisconnectPcb", "title": "Disconnect", "registerFn": "eeMcpDisconnect" },
+          { "id": "EeMcpStatusPcb", "title": "Show Status", "registerFn": "eeMcpShowStatus" }
+        ]
+      }
+    ],
+    "pcbView": [
+      {
+        "id": "EeMcpBridgePcbView",
+        "title": "EE MCP Bridge",
+        "menuItems": [
+          { "id": "EeMcpConnectPcbView", "title": "Connect", "registerFn": "eeMcpConnect" },
+          { "id": "EeMcpReconnectPcbView", "title": "Reconnect", "registerFn": "eeMcpReconnect" },
+          { "id": "EeMcpDisconnectPcbView", "title": "Disconnect", "registerFn": "eeMcpDisconnect" },
+          { "id": "EeMcpStatusPcbView", "title": "Show Status", "registerFn": "eeMcpShowStatus" }
         ]
       }
     ]

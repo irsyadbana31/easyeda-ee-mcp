@@ -43,6 +43,14 @@ export interface EdaRuntime {
       onMessage: (ev: { data: string }) => void,
       onConnected?: () => void,
     ): void;
+    create?(url: string): {
+      onopen?: () => void;
+      onmessage?: (ev: { data: unknown } | string) => void;
+      onclose?: () => void;
+      onerror?: (err: unknown) => void;
+      send(data: string): void;
+      close(): void;
+    };
     send?(id: string, data: string): void;
     close?(id: string): void;
   };

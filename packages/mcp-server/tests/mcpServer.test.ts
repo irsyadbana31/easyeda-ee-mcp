@@ -221,8 +221,39 @@ describe('MCP Server & WebSocket Bridge Integration', () => {
         });
       });
       expect(authedBridge.getStatus().connected).toBe(false);
+
+      // Official EasyEDA Desktop Origin should be allowed
+      await new Promise<void>((resolve, reject) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${bound.port}`, {
+          headers: { Origin: 'https://pro.lceda.cn' },
+        });
+        ws.on('open', () => {
+          ws.close();
+          resolve();
+        });
+        ws.on('error', reject);
+      });
     } finally {
       await authedBridge.stop();
+    }
+  });
+
+  it('gracefully falls back to ephemeral port on EADDRINUSE when fallbackOnPortInUse is enabled', async () => {
+    const primary = new EasyEdaBridgeServer({ host: '127.0.0.1', port: 0 });
+    const primaryBound = await primary.start();
+    const secondary = new EasyEdaBridgeServer({
+      host: '127.0.0.1',
+      port: primaryBound.port,
+      fallbackOnPortInUse: true,
+    });
+    try {
+      const secondaryBound = await secondary.start();
+      expect(secondaryBound.port).not.toBe(primaryBound.port);
+      expect(secondaryBound.port).toBeGreaterThan(0);
+      expect(secondary.getStatus().portConflictPort).toBe(primaryBound.port);
+    } finally {
+      await secondary.stop();
+      await primary.stop();
     }
   });
 });

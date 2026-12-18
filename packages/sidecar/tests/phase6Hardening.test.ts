@@ -362,4 +362,39 @@ describe('Phase 6 Production Gate Hardening', () => {
     const replay = await executeBatchIdempotent('board-1', [call], j2, async () => {});
     expect(replay.failedStep?.error).toMatch(/STEP_IN_DOUBT_NEEDS_INSPECTION/);
   });
+
+  it('marks PnP-only components absent from BOM CSV as DNP and sizes ESP32-MINI accurately', async () => {
+    const bomCsv = [
+      'reference,value,footprint,lcsc,quantity,manufacturer,mpn',
+      'U9,ESP32-C3-MINI-1-H4X,"SMD,16.6x13.2mm",C41349510,1,Espressif,ESP32-C3-MINI-1-H4X',
+    ].join('\n');
+    const pnpCsv = [
+      'Designator,Device,Footprint,Mid X,Mid Y,Rotation,Layer',
+      'U9,ESP32-C3-MINI-1-H4X,"SMD,16.6x13.2mm",465mil,1030mil,0,T',
+      'L1,470uH,AXIAL-TH,1860mil,1330mil,0,T',
+    ].join('\n');
+
+    const snap = parseEasyEdaCsvToSnapshot({
+      boardUuid: 'board-a',
+      boardName: 'Board A',
+      widthMil: 2283.5,
+      heightMil: 1496.1,
+      layerCount: 4,
+      bomCsv,
+      pickPlaceCsv: pnpCsv,
+    });
+
+    const u9 = snap.components.find((c) => c.ref === 'U9')!;
+    const l1 = snap.components.find((c) => c.ref === 'L1')!;
+    expect(u9.widthMil).toBe(520);
+    expect(u9.heightMil).toBe(654);
+    expect(l1.dnp).toBe(true);
+
+    const audit = await auditBomAndStock(snap, {
+      checkLiveStock: true,
+      strictLiveStock: true,
+      fetcher: async () => ({ lcsc: 'C41349510', mpn: 'ESP32-C3-MINI-1-H4X', stock: 3225 }),
+    });
+    expect(audit.diagnostics.some((d) => d.code === 'BOM_MISSING_LCSC')).toBe(false);
+  });
 });

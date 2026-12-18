@@ -134,7 +134,9 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
         ...status,
         hint: status.connected
           ? 'Bridge is connected and ready.'
-          : `Waiting for EasyEDA Pro extension on ws://${status.host}:${status.port}. Open EasyEDA Pro -> Extensions -> MCP Bridge.`,
+          : status.portConflictPort !== undefined
+            ? `Port ${status.portConflictPort} is already owned by another easyeda-ee-mcp session; bound fallback ws://${status.host}:${status.port}. Offline EE & sidecar_* tools work normally in this session.`
+            : `Waiting for EasyEDA Pro extension on ws://${status.host}:${status.port}. Open EasyEDA Pro -> EE MCP Bridge -> Connect.`,
       });
     },
   );

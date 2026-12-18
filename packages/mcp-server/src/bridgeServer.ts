@@ -26,6 +26,7 @@ export interface BridgeServerOptions {
   port?: number;
   requestTimeoutMs?: number;
   authToken?: string;
+  fallbackOnPortInUse?: boolean;
 }
 
 interface PendingRequest {
@@ -39,7 +40,9 @@ export class EasyEdaBridgeServer {
   private readonly requestedPort: number;
   private readonly requestTimeoutMs: number;
   private readonly authToken?: string;
+  private readonly fallbackOnPortInUse: boolean;
   private boundPort: number;
+  private portConflictPort?: number;
   private wss: WebSocketServer | null = null;
   private activeClient: WebSocket | null = null;
   private sessionInfo: BridgeSessionInfo = { connected: false };
@@ -51,20 +54,22 @@ export class EasyEdaBridgeServer {
     this.boundPort = this.requestedPort;
     this.requestTimeoutMs = options.requestTimeoutMs ?? 15_000;
     this.authToken = options.authToken;
+    this.fallbackOnPortInUse = options.fallbackOnPortInUse ?? false;
   }
 
-  async start(): Promise<{ host: string; port: number }> {
-    if (this.wss) {
-      return { host: this.host, port: this.boundPort };
-    }
-
+  private bindPort(port: number): Promise<{ host: string; port: number }> {
     return new Promise((resolve, reject) => {
       const wss = new WebSocketServer({
         host: this.host,
-        port: this.requestedPort,
+        port,
         verifyClient: (info: { req: { headers: { origin?: string } } }) => {
           const origin = info.req.headers.origin;
-          if (origin && /^https?:\/\//i.test(origin)) {
+          if (!origin || origin === 'null') return true;
+          if (/^(file|app):\/\//i.test(origin)) return true;
+          if (/^https:\/\/([a-z0-9-]+\.)*(lceda\.cn|easyeda\.com)(:\d+)?$/i.test(origin)) {
+            return true;
+          }
+          if (/^https?:\/\//i.test(origin)) {
             return false;
           }
           return true;
@@ -80,12 +85,29 @@ export class EasyEdaBridgeServer {
       wss.once('listening', () => {
         wss.removeListener('error', onStartupError);
         const addr = wss.address() as AddressInfo | null;
-        this.boundPort = addr?.port ?? this.requestedPort;
+        this.boundPort = addr?.port ?? port;
         this.wss = wss;
         this.attachHandlers(wss);
         resolve({ host: this.host, port: this.boundPort });
       });
     });
+  }
+
+  async start(): Promise<{ host: string; port: number }> {
+    if (this.wss) {
+      return { host: this.host, port: this.boundPort };
+    }
+
+    try {
+      return await this.bindPort(this.requestedPort);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'EADDRINUSE' && this.fallbackOnPortInUse && this.requestedPort !== 0) {
+        this.portConflictPort = this.requestedPort;
+        return this.bindPort(0);
+      }
+      throw err;
+    }
   }
 
   private attachHandlers(wss: WebSocketServer): void {
@@ -174,11 +196,16 @@ export class EasyEdaBridgeServer {
     }
   }
 
-  getStatus(): BridgeSessionInfo & { host: string; port: number } {
+  getStatus(): BridgeSessionInfo & {
+    host: string;
+    port: number;
+    portConflictPort?: number;
+  } {
     return {
       ...this.sessionInfo,
       host: this.host,
       port: this.boundPort,
+      ...(this.portConflictPort !== undefined ? { portConflictPort: this.portConflictPort } : {}),
     };
   }
 

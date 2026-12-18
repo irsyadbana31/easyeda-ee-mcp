@@ -62,7 +62,7 @@ All 6 sidecar tools run **without touching the EasyEDA bridge**:
 npm install
 npm run build
 npm run typecheck
-npm test              # Runs 7 test suites / 39 Vitest tests
+npm test              # Runs 7 test suites / 42 Vitest tests
 npm run demo:svg      # Generates EE-style SVG preview
 npm run demo:verify   # Runs ERC + EE assertions on ESP32-S3 demo
 npm run pack:eext     # Builds packages/extension/dist/easyeda-ee-mcp-bridge.eext
@@ -94,7 +94,7 @@ Choose the mode matching your workflow:
   ```
 
 - **Mode B — Full `.eext` Schematic Bridge Mode (`127.0.0.1:8765`):**
-  Uses the default port `8765` (does not conflict with `oaslananka`'s port `49620`):
+  Uses the default port `8765` (does not conflict with `oaslananka`'s port `49620`; parallel AGY sessions automatically fall back to an ephemeral port on `EADDRINUSE` so offline/sidecar tools keep working):
 
   ```bash
   agy mcp add easyeda-ee -- node /path/to/easyeda-ee-mcp/packages/mcp-server/dist/cli.js
@@ -104,6 +104,7 @@ Choose the mode matching your workflow:
   1. Open **Extensions Manager** -> **Import Extension**.
   2. Select `packages/extension/dist/easyeda-ee-mcp-bridge.eext`.
   3. Enable **Allow interactive with external** for **EasyEDA EE MCP Bridge**.
+  4. Click **EE MCP Bridge -> Connect** in the Home, Schematic, or PCB header menu.
 
 > **AGY Box Operational Notes:**
 > - For headless AGY CLI runs, make sure `mcp(*)` is allowed in `~/.gemini/antigravity-cli/settings.json`.
