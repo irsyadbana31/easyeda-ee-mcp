@@ -57,6 +57,9 @@ export interface EdaRuntime {
   dmt_SelectControl?: {
     getCurrentDocumentInfo?(): Promise<EdaDocumentInfo | null>;
   };
+  dmt_Project?: {
+    getCurrentProjectInfo?(): Promise<{ uuid?: string; name?: string } | null>;
+  };
   dmt_Schematic?: {
     save?(): Promise<boolean>;
   };
@@ -74,6 +77,7 @@ export interface EdaRuntime {
   };
   sch_PrimitiveComponent?: {
     getAll?(): Promise<EdaComponentInfo[]>;
+    get?(id: string): Promise<unknown>;
     getAllPinsByPrimitiveId?(id: string): Promise<EdaPinInfo[]>;
     create?(
       device: { libraryUuid: string; uuid: string },
@@ -84,12 +88,14 @@ export interface EdaRuntime {
     ): Promise<EdaComponentInfo | null>;
     modify?(
       id: string,
-      prop: { designator?: string; name?: string },
+      prop: Record<string, unknown>,
     ): Promise<unknown>;
+    delete?(ids: string | string[]): Promise<unknown>;
   };
   sch_PrimitiveWire?: {
     getAll?(): Promise<unknown[]>;
     create?(line: number[], net?: string): Promise<unknown>;
+    delete?(ids: string | string[]): Promise<unknown>;
   };
   sch_PrimitiveNetFlag?: {
     create?(
@@ -116,6 +122,7 @@ export interface EdaRuntime {
       content: string,
       rotation?: number,
     ): Promise<unknown>;
+    delete?(ids: string | string[]): Promise<unknown>;
   };
   sch_Drc?: {
     check?(strict?: boolean, userInterface?: boolean): Promise<unknown>;

@@ -9,7 +9,7 @@ function pickObj<T = Record<string, unknown>>(
     const rec = root as Record<string, unknown>;
     for (const name of names) {
       const val = rec[name];
-      if (val && typeof val === 'object') {
+      if (val && (typeof val === 'object' || typeof val === 'function')) {
         return val as T;
       }
     }
@@ -81,6 +81,12 @@ export function resolveEdaRuntime(explicitEda?: EdaRuntime): EdaRuntime {
     }
   >(roots, 'sch_PrimitiveComponent', 'SCH_PrimitiveComponent');
 
+  const dmtProject = pickObj<NonNullable<EdaRuntime['dmt_Project']>>(
+    roots,
+    'dmt_Project',
+    'DMT_Project',
+  );
+
   const netFlagObj = pickObj<NonNullable<EdaRuntime['sch_PrimitiveNetFlag']>>(
     roots,
     'sch_PrimitiveNetFlag',
@@ -97,6 +103,7 @@ export function resolveEdaRuntime(explicitEda?: EdaRuntime): EdaRuntime {
     sys_Message: sysMessage,
     sys_WebSocket: pickObj(roots, 'sys_WebSocket', 'SYS_WebSocket'),
     dmt_SelectControl: pickObj(roots, 'dmt_SelectControl', 'DMT_SelectControl'),
+    dmt_Project: dmtProject,
     dmt_Schematic: schDoc,
     dmt_Pcb: pcbDoc,
     lib_Device: pickObj(roots, 'lib_Device', 'LIB_Device'),

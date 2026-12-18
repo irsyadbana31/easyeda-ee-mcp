@@ -320,4 +320,215 @@ describe('EasyEDA Pro V4 Extension & Full E2E Chain', () => {
       g.SYS_Environment = prevEnv;
     }
   });
+
+  it('re-routes orthogonally on real EasyEDA 4.1.128 pin-mismatch, static class save, Blob BOM & schematic DRC', async () => {
+    const g = globalThis as Record<string, unknown>;
+    const prev = {
+      SYS_Environment: g.SYS_Environment,
+      DMT_SelectControl: g.DMT_SelectControl,
+      SCH_Document: g.SCH_Document,
+      LIB_Device: g.LIB_Device,
+      SCH_PrimitiveComponent: g.SCH_PrimitiveComponent,
+      SCH_PrimitiveWire: g.SCH_PrimitiveWire,
+      SCH_PrimitiveText: g.SCH_PrimitiveText,
+      SCH_ManufactureData: g.SCH_ManufactureData,
+      PCB_Drc: g.PCB_Drc,
+    };
+
+    const refBlueprint = {
+      title: 'ESP32-S3 Minimal Reference',
+      revision: '1.0',
+      blocks: [
+        {
+          id: 'power',
+          title: 'Power Supply (5V to 3V3)',
+          role: 'power' as const,
+          components: [
+            {
+              ref: 'U1',
+              kind: 'ic' as const,
+              value: 'AP2112K-3.3',
+              lcsc: 'C51118',
+              roleHint: 'main' as const,
+              pins: [
+                { number: '1', name: 'VIN', side: 'left' as const, electricalType: 'power_in' as const },
+                { number: '3', name: 'EN', side: 'left' as const, electricalType: 'input' as const },
+                { number: '5', name: 'VOUT', side: 'right' as const, electricalType: 'power_out' as const },
+                { number: '2', name: 'GND', side: 'bottom' as const, electricalType: 'gnd' as const },
+              ],
+            },
+            {
+              ref: 'C1',
+              kind: 'capacitor' as const,
+              value: '10uF',
+              lcsc: 'C15850',
+              roleHint: 'decoupling' as const,
+              pins: [
+                { number: '1', name: '1', side: 'top' as const, electricalType: 'passive' as const },
+                { number: '2', name: '2', side: 'bottom' as const, electricalType: 'passive' as const },
+              ],
+            },
+            {
+              ref: 'C2',
+              kind: 'capacitor' as const,
+              value: '100nF',
+              lcsc: 'C14663',
+              roleHint: 'decoupling' as const,
+              pins: [
+                { number: '1', name: '1', side: 'top' as const, electricalType: 'passive' as const },
+                { number: '2', name: '2', side: 'bottom' as const, electricalType: 'passive' as const },
+              ],
+            },
+          ],
+        },
+      ],
+      nets: [
+        { name: '+5V', kind: 'power' as const, connections: [{ ref: 'U1', pin: 'VIN' }, { ref: 'U1', pin: 'EN' }, { ref: 'C1', pin: '1' }] },
+        { name: '+3V3', kind: 'power' as const, connections: [{ ref: 'U1', pin: 'VOUT' }, { ref: 'C2', pin: '1' }] },
+        { name: 'GND', kind: 'gnd' as const, connections: [{ ref: 'U1', pin: 'GND' }, { ref: 'C1', pin: '2' }, { ref: 'C2', pin: '2' }] },
+      ],
+    };
+
+    const refLayout = layoutSchematic(refBlueprint);
+    const nativeComps: Array<{
+      id: string;
+      designator: string;
+      name: string;
+      supplierId: string;
+      pins: Array<{ getState_PrimitiveId: () => string; getState_PinNumber: () => string; getState_PinName: () => string; getState_X: () => number; getState_Y: () => number; getState_Rotation: () => number }>;
+    }> = [];
+    const nativeWires: Array<{ line: number[]; net?: string }> = [];
+    const nativeFlags: Array<{ kind: string; net: string; x: number; y: number }> = [];
+    let seq = 1;
+
+    try {
+      g.SYS_Environment = { getEditorCurrentVersion: () => '4.1.128' };
+      g.DMT_SelectControl = {
+        getCurrentDocumentInfo: async () => ({ documentType: 1, uuid: 'sch-4128', projectName: 'Dummy' }),
+      };
+      // Static class API (typeof === 'function')
+      g.SCH_Document = class {
+        static async save() {
+          return true;
+        }
+      };
+      g.LIB_Device = {
+        search: async (q: string) => [{ uuid: `dev-${q}`, libraryUuid: 'lib-1', name: q, supplierId: q }],
+      };
+      g.SCH_PrimitiveComponent = {
+        getAll: async () =>
+          nativeComps.map((c) => ({
+            getState_PrimitiveId: () => c.id,
+            getState_Designator: () => c.designator,
+            getState_Name: () => c.name,
+            getState_SupplierId: () => c.supplierId,
+          })),
+        get: async (id: string) => {
+          const c = nativeComps.find((x) => x.id === id);
+          return c ? { getState_PrimitiveId: () => c.id, getState_X: () => 0, getState_Y: () => 0 } : null;
+        },
+        create: async (dev: { uuid: string }, x: number, y: number) => {
+          const id = `nat-${seq++}`;
+          const lcsc = dev.uuid.replace(/^dev-/, '');
+          const makePin = (num: string, name: string, px: number, py: number, rot: number) => ({
+            getState_PrimitiveId: () => `${id}-p-${num}`,
+            getState_PinNumber: () => num,
+            getState_PinName: () => name,
+            getState_X: () => px,
+            getState_Y: () => py,
+            getState_Rotation: () => rot,
+          });
+          // Simulate real EasyEDA symbol geometry mismatch: U1.VIN at (120, 170) instead of planned (150, 180)
+          const pins =
+            lcsc === 'C51118'
+              ? [
+                  makePin('1', 'VIN', 120, 170, 180),
+                  makePin('3', 'EN', 120, 150, 180),
+                  makePin('5', 'VOUT', 220, 170, 0),
+                  makePin('2', 'GND', 120, 130, 180),
+                ]
+              : [
+                  makePin('1', '1', x, y + 20, 90),
+                  makePin('2', '2', x, y - 20, 270),
+                ];
+          nativeComps.push({ id, designator: '', name: '', supplierId: lcsc, pins });
+          return { getState_PrimitiveId: () => id };
+        },
+        modify: async (id: string, prop: Record<string, unknown>) => {
+          const c = nativeComps.find((x) => x.id === id);
+          if (c) {
+            if (typeof prop.designator === 'string') c.designator = prop.designator;
+            if (typeof prop.name === 'string') c.name = prop.name;
+          }
+        },
+        getAllPinsByPrimitiveId: async (id: string) => nativeComps.find((x) => x.id === id)?.pins ?? [],
+        createNetFlag: async (kind: string, net: string, x: number, y: number) => {
+          nativeFlags.push({ kind, net, x, y });
+          return { getState_PrimitiveId: () => `flag-${nativeFlags.length}` };
+        },
+      };
+      g.SCH_PrimitiveWire = {
+        create: async (line: number[], net?: string) => {
+          for (let i = 0; i + 3 < line.length; i += 2) {
+            if (line[i] !== line[i + 2] && line[i + 1] !== line[i + 3]) {
+              throw new Error('create failed! non-orthogonal wire');
+            }
+          }
+          nativeWires.push({ line, net });
+          return { getState_PrimitiveId: () => `wire-${nativeWires.length}` };
+        },
+      };
+      g.SCH_PrimitiveText = {
+        create: async () => ({ getState_PrimitiveId: () => 'txt-1' }),
+      };
+      g.SCH_ManufactureData = {
+        getBomFile: async () => new Blob(['reference,value\nU1,AP2112K-3.3\n'], { type: 'text/csv' }),
+      };
+      g.PCB_Drc = {
+        check: async () => {
+          throw new Error('DRC cannot run on schematic');
+        },
+      };
+
+      const eda = resolveEdaRuntime();
+      const applyRes = (await handleBridgeRequest(eda, 'schematic.apply_layout', {
+        blueprint: refBlueprint,
+        layout: refLayout,
+      })) as {
+        placedComponents: number;
+        placedWires: number;
+        placedPowerFlags: number;
+        reroutedFromReadback: boolean;
+        yAxis: string;
+        unresolvedComponents: string[];
+      };
+
+      expect(applyRes.placedComponents).toBe(3);
+      expect(applyRes.unresolvedComponents).toHaveLength(0);
+      expect(applyRes.reroutedFromReadback).toBe(true);
+      expect(applyRes.yAxis).toBe('up');
+      expect(applyRes.placedWires).toBeGreaterThan(0);
+      expect(applyRes.placedPowerFlags).toBeGreaterThan(0);
+      // Verify first wire starts from real U1.VIN (120, 170) orthogonally
+      expect(nativeWires.some((w) => w.line[0] === 120 && w.line[1] === 170)).toBe(true);
+
+      const saveRes = (await handleBridgeRequest(eda, 'document.save')) as { saved: boolean };
+      expect(saveRes.saved).toBe(true);
+
+      const bomRes = (await handleBridgeRequest(eda, 'export.fab', { format: 'bom' })) as {
+        text?: string;
+        sizeBytes?: number;
+      };
+      expect(bomRes.text).toContain('U1,AP2112K-3.3');
+
+      const drcRes = (await handleBridgeRequest(eda, 'drc.run')) as {
+        ok: boolean;
+        code?: string;
+      };
+      expect(drcRes.ok).toBe(false);
+      expect(drcRes.code).toBe('WRONG_DOCUMENT_TYPE');
+    } finally {
+      Object.assign(g, prev);
+    }
+  });
 });

@@ -10,6 +10,7 @@
     "pack:eext": "node ./scripts/pack-eext.mjs"
   },
   "dependencies": {
+    "@easyeda-ee-mcp/ee-layout": "0.1.0",
     "@easyeda-ee-mcp/shared": "0.1.0"
   }
 }

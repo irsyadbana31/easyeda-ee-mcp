@@ -12,6 +12,10 @@ import {
   type WireSegment,
 } from '@easyeda-ee-mcp/shared';
 
+export interface RouteOptions {
+  yAxis?: 'down' | 'up';
+}
+
 export interface RoutingOutput {
   wires: WireSegment[];
   junctions: JunctionDot[];
@@ -80,7 +84,10 @@ function emitNetLabelWithStub(
   pin: PlacedPin,
   net: NetDef,
   grid: number,
+  yAxis: 'down' | 'up' = 'down',
 ): void {
+  const upSign = yAxis === 'up' ? 1 : -1;
+  const downSign = -upSign;
   const stubLen = 5 * grid; // 50 units
   const { x, y } = pin.tipPoint;
 
@@ -106,7 +113,10 @@ function emitNetLabelWithStub(
     });
   } else {
     // top or bottom signal pin on vertical passive: step out 10 vertically then 50 right
-    const stepY = pin.side === 'top' ? snapToGrid(y - grid, grid) : snapToGrid(y + grid, grid);
+    const stepY =
+      pin.side === 'top'
+        ? snapToGrid(y + upSign * grid, grid)
+        : snapToGrid(y + downSign * grid, grid);
     const endX = snapToGrid(x + stubLen, grid);
     addNonZeroSegment(wires, x, y, x, stepY, net.name, net.kind);
     addNonZeroSegment(wires, x, stepY, endX, stepY, net.name, net.kind);
@@ -123,8 +133,12 @@ function emitNetLabelWithStub(
 export function routeNets(
   bp: SchematicBlueprint,
   components: PlacedComponent[],
+  options: RouteOptions = {},
 ): RoutingOutput {
   const grid = bp.gridUnit ?? GRID_UNIT;
+  const yAxis = options.yAxis ?? 'down';
+  const upSign = yAxis === 'up' ? 1 : -1;
+  const downSign = -upSign;
   const wires: WireSegment[] = [];
   const junctions: JunctionDot[] = [];
   const powerSymbols: PowerSymbol[] = [];
@@ -160,10 +174,10 @@ export function routeNets(
             pin.side === 'left'
               ? snapToGrid(x - 2 * grid, grid)
               : snapToGrid(x + 2 * grid, grid);
-          targetY = snapToGrid(y - 2 * grid, grid);
+          targetY = snapToGrid(y + upSign * 2 * grid, grid);
         } else if (pin.side === 'bottom') {
           targetX = snapToGrid(x + 2 * grid, grid);
-          targetY = snapToGrid(y - 2 * grid, grid);
+          targetY = snapToGrid(y + upSign * 2 * grid, grid);
         }
 
         const nearby = placedForNet.find(
@@ -201,12 +215,12 @@ export function routeNets(
         if (pin.side === 'left' || pin.side === 'right') {
           targetX =
             pin.side === 'left'
-              ? snapToGrid(x - 2 * grid, grid)
-              : snapToGrid(x + 2 * grid, grid);
-          targetY = snapToGrid(y + 2 * grid, grid);
+              ? snapToGrid(x - 4 * grid, grid)
+              : snapToGrid(x + 4 * grid, grid);
+          targetY = snapToGrid(y + downSign * 2 * grid, grid);
         } else if (pin.side === 'top') {
           targetX = snapToGrid(x + 2 * grid, grid);
-          targetY = snapToGrid(y + 2 * grid, grid);
+          targetY = snapToGrid(y + downSign * 2 * grid, grid);
         }
 
         const nearby = placedForNet.find(
@@ -240,7 +254,7 @@ export function routeNets(
 
     if (blocksTouched.size > 1 || resolved.length > 3 || resolved.length === 1) {
       for (const { pin } of resolved) {
-        emitNetLabelWithStub(wires, netLabels, pin, net, grid);
+        emitNetLabelWithStub(wires, netLabels, pin, net, grid, yAxis);
       }
       continue;
     }
@@ -308,7 +322,7 @@ export function routeNets(
       }
     } else {
       for (const { pin } of resolved) {
-        emitNetLabelWithStub(wires, netLabels, pin, net, grid);
+        emitNetLabelWithStub(wires, netLabels, pin, net, grid, yAxis);
       }
     }
   }

@@ -1,6 +1,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
 import { deflateRawSync } from 'node:zlib';
 import ts from 'typescript';
 
@@ -44,8 +45,14 @@ function transpileCjs(filePath) {
 }
 
 function buildStandaloneCjsBundle() {
-  const sharedCode = transpileCjs(
+  const sharedProtocolCode = transpileCjs(
     resolve(repoRoot, 'packages/shared/src/bridgeProtocol.ts'),
+  );
+  const sharedGridCode = transpileCjs(
+    resolve(repoRoot, 'packages/shared/src/layoutIr.ts'),
+  );
+  const routerCode = transpileCjs(
+    resolve(repoRoot, 'packages/ee-layout/src/router.ts'),
   );
   const handlersCode = transpileCjs(resolve(extRoot, 'src/handlers.ts'));
   const shimCode = transpileCjs(resolve(extRoot, 'src/runtimeShim.ts'));
@@ -56,7 +63,18 @@ function buildStandaloneCjsBundle() {
 (function (rootExports) {
   var __mods = {
     "@easyeda-ee-mcp/shared": function (require, module, exports) {
-${sharedCode}
+      var __p = { exports: {} };
+      (function (module, exports) {
+${sharedProtocolCode}
+      })(__p, __p.exports);
+      var __g = { exports: {} };
+      (function (module, exports) {
+${sharedGridCode}
+      })(__g, __g.exports);
+      Object.assign(exports, __p.exports, __g.exports);
+    },
+    "@easyeda-ee-mcp/ee-layout": function (require, module, exports) {
+${routerCode}
     },
     "./edaTypes.js": function (require, module, exports) {
       // Type-only module
@@ -156,6 +174,21 @@ function buildZip(entries) {
 
 mkdirSync(bundleDir, { recursive: true });
 const bundleCode = buildStandaloneCjsBundle();
+
+// Smoke-verify that the standalone CJS bundle loads cleanly in an isolated VM
+const sandbox = {
+  module: { exports: {} },
+  exports: {},
+  console,
+  setTimeout,
+  clearTimeout,
+  Buffer,
+};
+runInNewContext(bundleCode, sandbox);
+if (typeof sandbox.module.exports.eeMcpConnect !== 'function') {
+  throw new Error('Bundle smoke check failed: eeMcpConnect missing');
+}
+
 writeFileSync(bundleFile, bundleCode, 'utf8');
 
 const entries = [
