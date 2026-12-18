@@ -1,6 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { EasyEdaBridgeServer } from './bridgeServer.js';
 import { registerTools } from './tools.js';
+import { registerSidecarTools } from './sidecarTools.js';
 
 export function createMcpServer(bridge: EasyEdaBridgeServer): McpServer {
   const server = new McpServer({
@@ -9,5 +10,6 @@ export function createMcpServer(bridge: EasyEdaBridgeServer): McpServer {
   });
 
   registerTools(server, bridge);
+  registerSidecarTools(server);
   return server;
 }

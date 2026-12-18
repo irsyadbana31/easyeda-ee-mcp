@@ -1,0 +1,228 @@
+import { readFileSync } from 'node:fs';
+import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { z } from 'zod';
+import {
+  BoardSnapshotSchema,
+  IdempotencyJournal,
+  PatchPlanSchema,
+  auditBomAndStock,
+  computeStepHash,
+  mergeAndSimulatePatches,
+  parseEasyEdaCsvToSnapshot,
+  runPcbDfmLint,
+  verifyEproSaveOnDisk,
+  verifyJlcpcbExportDir,
+} from '@easyeda-ee-mcp/sidecar';
+
+function jsonResult(data: unknown, isError: boolean = false) {
+  return {
+    isError,
+    content: [
+      {
+        type: 'text' as const,
+        text: JSON.stringify(data, null, 2),
+      },
+    ],
+  };
+}
+
+export function registerSidecarTools(server: McpServer): void {
+  // 11. sidecar_audit_snapshot
+  server.registerTool(
+    'sidecar_audit_snapshot',
+    {
+      description:
+        'Audit a BoardSnapshot offline for PCB DFM/geometry issues (courtyard overlap, 90° bends, 0.5oz inner trace width, decoupling distance, via-in-pad, antenna keepout) and BOM/LCSC MPN mismatch + optional live LCSC stock check.',
+      inputSchema: {
+        snapshot: BoardSnapshotSchema,
+        checkLiveStock: z.boolean().optional(),
+        minStock: z.number().int().positive().optional(),
+      },
+    },
+    async ({ snapshot, checkLiveStock, minStock }) => {
+      try {
+        const pcbDiagnostics = runPcbDfmLint(snapshot);
+        const bomResult = await auditBomAndStock(snapshot, {
+          checkLiveStock: checkLiveStock ?? false,
+          minStock: minStock ?? 20,
+        });
+        const diagnostics = [...pcbDiagnostics, ...bomResult.diagnostics];
+        const errorCount = diagnostics.filter((d) => d.severity === 'error').length;
+        const warningCount = diagnostics.filter((d) => d.severity === 'warning').length;
+
+        return jsonResult({
+          passed: errorCount === 0,
+          errorCount,
+          warningCount,
+          basicCount: bomResult.basicCount,
+          extendedCount: bomResult.extendedCount,
+          diagnostics,
+        });
+      } catch (err) {
+        return jsonResult(
+          { ok: false, message: err instanceof Error ? err.message : String(err) },
+          true,
+        );
+      }
+    },
+  );
+
+  // 12. sidecar_merge_and_simulate_patches
+  server.registerTool(
+    'sidecar_merge_and_simulate_patches',
+    {
+      description:
+        'Merge parallel PatchPlans from multiple specialist agents, detect inter-agent conflicts, simulate all changes in RAM, run PCB/BOM linter, and compile ordered oaslananka MCP calls ready for batch replay.',
+      inputSchema: {
+        snapshot: BoardSnapshotSchema,
+        plans: z.array(PatchPlanSchema).min(1),
+      },
+    },
+    async ({ snapshot, plans }) => {
+      try {
+        const result = await mergeAndSimulatePatches(snapshot, plans);
+        return jsonResult(result);
+      } catch (err) {
+        return jsonResult(
+          { ok: false, message: err instanceof Error ? err.message : String(err) },
+          true,
+        );
+      }
+    },
+  );
+
+  // 13. sidecar_journal_manage
+  server.registerTool(
+    'sidecar_journal_manage',
+    {
+      description:
+        'Manage a crash-safe JSONL idempotency journal for serial oaslananka batch replay (check status, compute step hash, record commit or failure).',
+      inputSchema: {
+        action: z.enum(['status', 'is_committed', 'record_commit', 'record_fail']),
+        journalPath: z.string().min(1),
+        boardUuid: z.string().min(1),
+        stepKey: z.string().optional(),
+        payload: z.record(z.unknown()).optional(),
+        detail: z.string().optional(),
+      },
+    },
+    async ({ action, journalPath, boardUuid, stepKey, payload, detail }) => {
+      try {
+        const journal = new IdempotencyJournal(journalPath);
+        if (action === 'status') {
+          return jsonResult(journal.getSummary(boardUuid));
+        }
+
+        if (!stepKey) {
+          return jsonResult(
+            { ok: false, message: 'stepKey is required for this journal action' },
+            true,
+          );
+        }
+
+        const opHash = computeStepHash(boardUuid, stepKey, payload ?? {});
+        if (action === 'is_committed') {
+          return jsonResult({
+            stepKey,
+            opHash,
+            committed: journal.isCommitted(opHash),
+          });
+        }
+
+        const entry = journal.record(
+          boardUuid,
+          stepKey,
+          opHash,
+          action === 'record_commit' ? 'committed' : 'failed',
+          detail,
+        );
+        return jsonResult({ ok: true, entry });
+      } catch (err) {
+        return jsonResult(
+          { ok: false, message: err instanceof Error ? err.message : String(err) },
+          true,
+        );
+      }
+    },
+  );
+
+  // 14. sidecar_verify_disk_artifacts
+  server.registerTool(
+    'sidecar_verify_disk_artifacts',
+    {
+      description:
+        'Verify on-disk persistence of EasyEDA .epro saves (size, ZIP magic bytes, mtime, SHA-256 change) or JLCPCB fabrication export folders (4-layer Gerber ZIP entries, BOM CSV, Pick-and-Place CSV).',
+      inputSchema: {
+        mode: z.enum(['epro_file', 'jlcpcb_dir']),
+        targetPath: z.string().min(1),
+        layerCount: z.union([z.literal(2), z.literal(4)]).optional(),
+        previousSha256: z.string().optional(),
+        minMtimeMs: z.number().optional(),
+      },
+    },
+    async ({ mode, targetPath, layerCount, previousSha256, minMtimeMs }) => {
+      try {
+        if (mode === 'epro_file') {
+          return jsonResult(
+            verifyEproSaveOnDisk(targetPath, { previousSha256, minMtimeMs }),
+          );
+        }
+        return jsonResult(
+          verifyJlcpcbExportDir(targetPath, { layerCount: layerCount ?? 4 }),
+        );
+      } catch (err) {
+        return jsonResult(
+          { ok: false, message: err instanceof Error ? err.message : String(err) },
+          true,
+        );
+      }
+    },
+  );
+
+  // 15. sidecar_parse_jlcpcb_csvs
+  server.registerTool(
+    'sidecar_parse_jlcpcb_csvs',
+    {
+      description:
+        'Parse EasyEDA Pro exported BOM CSV and Pick-and-Place CSV files on disk into a normalized BoardSnapshot for parallel multi-agent auditing.',
+      inputSchema: {
+        boardUuid: z.string().min(1),
+        boardName: z.string().min(1),
+        widthMil: z.number().positive(),
+        heightMil: z.number().positive(),
+        layerCount: z.union([z.literal(2), z.literal(4)]).optional(),
+        bomCsvPath: z.string().min(1),
+        pickPlaceCsvPath: z.string().min(1),
+      },
+    },
+    async ({
+      boardUuid,
+      boardName,
+      widthMil,
+      heightMil,
+      layerCount,
+      bomCsvPath,
+      pickPlaceCsvPath,
+    }) => {
+      try {
+        const bomCsv = readFileSync(bomCsvPath, 'utf8');
+        const pickPlaceCsv = readFileSync(pickPlaceCsvPath, 'utf8');
+        const snapshot = parseEasyEdaCsvToSnapshot({
+          boardUuid,
+          boardName,
+          widthMil,
+          heightMil,
+          layerCount,
+          bomCsv,
+          pickPlaceCsv,
+        });
+        return jsonResult(snapshot);
+      } catch (err) {
+        return jsonResult(
+          { ok: false, message: err instanceof Error ? err.message : String(err) },
+          true,
+        );
+      }
+    },
+  );
+}

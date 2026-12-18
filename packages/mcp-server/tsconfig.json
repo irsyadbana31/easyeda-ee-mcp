@@ -8,6 +8,7 @@
   "references": [
     { "path": "../shared" },
     { "path": "../ee-layout" },
-    { "path": "../ee-verifier" }
+    { "path": "../ee-verifier" },
+    { "path": "../sidecar" }
   ]
 }

@@ -1,0 +1,147 @@
+import { z } from 'zod';
+
+export const ComponentRoleSchema = z.enum([
+  'ic',
+  'decoupling',
+  'antenna_module',
+  'inductor',
+  'connector',
+  'passive',
+  'test_point',
+  'fiducial',
+  'mounting_hole',
+]);
+export type ComponentRole = z.infer<typeof ComponentRoleSchema>;
+
+export const PcbComponentSnapshotSchema = z.object({
+  ref: z.string().min(1),
+  value: z.string().min(1),
+  mpn: z.string().optional(),
+  lcsc: z.string().optional(),
+  footprint: z.string().optional(),
+  layer: z.enum(['top', 'bottom']).default('top'),
+  xMil: z.number(),
+  yMil: z.number(),
+  rotationDeg: z.number().default(0),
+  widthMil: z.number().positive(),
+  heightMil: z.number().positive(),
+  isThroughHole: z.boolean().optional(),
+  dnp: z.boolean().optional(),
+  role: ComponentRoleSchema.optional(),
+  targetIcRef: z.string().optional(),
+});
+export type PcbComponentSnapshot = z.infer<typeof PcbComponentSnapshotSchema>;
+
+export const NetClassSchema = z.enum([
+  'signal',
+  'usb_diff',
+  'gate_drive',
+  'power_low',
+  'power_mid',
+  'power_high',
+]);
+export type NetClass = z.infer<typeof NetClassSchema>;
+
+export const PcbLayerSchema = z.enum(['L1', 'L2', 'L15', 'L16']);
+export type PcbLayer = z.infer<typeof PcbLayerSchema>;
+
+export const TrackPointSchema = z.object({
+  xMil: z.number(),
+  yMil: z.number(),
+});
+export type TrackPoint = z.infer<typeof TrackPointSchema>;
+
+export const PcbTrackSnapshotSchema = z.object({
+  id: z.string().optional(),
+  net: z.string().min(1),
+  netClass: NetClassSchema.optional(),
+  layer: PcbLayerSchema,
+  widthMil: z.number().positive(),
+  points: z.array(TrackPointSchema).min(2),
+});
+export type PcbTrackSnapshot = z.infer<typeof PcbTrackSnapshotSchema>;
+
+export const PcbViaSnapshotSchema = z.object({
+  xMil: z.number(),
+  yMil: z.number(),
+  net: z.string().min(1),
+  drillMil: z.number().positive(),
+  padMil: z.number().positive(),
+});
+export type PcbViaSnapshot = z.infer<typeof PcbViaSnapshotSchema>;
+
+export const PcbKeepoutSnapshotSchema = z.object({
+  id: z.string().optional(),
+  xMil: z.number(),
+  yMil: z.number(),
+  widthMil: z.number().positive(),
+  heightMil: z.number().positive(),
+  layers: z.array(z.string().min(1)).min(1),
+});
+export type PcbKeepoutSnapshot = z.infer<typeof PcbKeepoutSnapshotSchema>;
+
+export const BoardSnapshotSchema = z.object({
+  boardUuid: z.string().min(1),
+  boardName: z.string().min(1),
+  widthMil: z.number().positive(),
+  heightMil: z.number().positive(),
+  layerCount: z.union([z.literal(2), z.literal(4)]),
+  components: z.array(PcbComponentSnapshotSchema),
+  tracks: z.array(PcbTrackSnapshotSchema),
+  vias: z.array(PcbViaSnapshotSchema),
+  keepouts: z.array(PcbKeepoutSnapshotSchema),
+});
+export type BoardSnapshot = z.infer<typeof BoardSnapshotSchema>;
+
+export const PatchOperationSchema = z.discriminatedUnion('op', [
+  z.object({
+    op: z.literal('move_component'),
+    ref: z.string().min(1),
+    xMil: z.number(),
+    yMil: z.number(),
+    rotationDeg: z.number().optional(),
+    reason: z.string().min(1),
+  }),
+  z.object({
+    op: z.literal('swap_bom_part'),
+    ref: z.string().min(1),
+    newValue: z.string().min(1),
+    newLcsc: z.string().min(1),
+    newMpn: z.string().optional(),
+    reason: z.string().min(1),
+  }),
+  z.object({
+    op: z.literal('replace_track'),
+    trackId: z.string().optional(),
+    net: z.string().min(1),
+    netClass: NetClassSchema.optional(),
+    layer: PcbLayerSchema,
+    widthMil: z.number().positive(),
+    points: z.array(TrackPointSchema).min(2),
+    reason: z.string().min(1),
+  }),
+  z.object({
+    op: z.literal('add_component'),
+    component: PcbComponentSnapshotSchema,
+    reason: z.string().min(1),
+  }),
+  z.object({
+    op: z.literal('add_keepout'),
+    keepout: PcbKeepoutSnapshotSchema,
+    reason: z.string().min(1),
+  }),
+  z.object({
+    op: z.literal('raw_oaslananka_call'),
+    toolName: z.string().min(1),
+    args: z.record(z.unknown()),
+    reason: z.string().min(1),
+  }),
+]);
+export type PatchOperation = z.infer<typeof PatchOperationSchema>;
+
+export const PatchPlanSchema = z.object({
+  agentRole: z.string().min(1),
+  boardUuid: z.string().min(1),
+  operations: z.array(PatchOperationSchema),
+});
+export type PatchPlan = z.infer<typeof PatchPlanSchema>;
