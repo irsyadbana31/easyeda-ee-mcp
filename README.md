@@ -51,7 +51,7 @@ All 6 sidecar tools run **without touching the EasyEDA bridge**:
 | :--- | :--- | :--- | :--- |
 | 11 | `sidecar_import_placement_context` | Offline | Convert raw `easyeda_pcb_placement_context` JSON (`oaslananka v1.30.2`) into a normalized `BoardSnapshot` (optionally merging `bomCsvPath` / `pickPlaceCsvPath`). |
 | 12 | `sidecar_parse_jlcpcb_csvs` | Offline | Parse exported EasyEDA BOM CSV + Pick-and-Place CSV on disk into a `BoardSnapshot`. |
-| 13 | `sidecar_audit_snapshot` | Offline / LCSC HTTP | Offline PCB DFM/EMC lint (pad-pair overlap & paste aperture including same-net, mirror-aware GTO/GBO silk bounds with allowlist, courtyard overlap, `90°` trace bends, `0.5 oz` inner-layer trace width, `>160 mil` decoupling cap distance, via-in-pad, `250 mil` lateral antenna keepout) + header-tolerant fail-closed BOM/LCSC MPN audit & optional live LCSC stock check (`checkLiveStock=true`, `strictLiveStock=true`). |
+| 13 | `sidecar_audit_snapshot` | Offline / `.eext` / LCSC | Offline PCB DFM/EMC lint (pad-pair overlap & paste aperture including same-net, mirror-aware GTO/GBO silk bounds with allowlist, courtyard overlap, `90°` trace bends, `0.5 oz` inner-layer trace width, `>160 mil` decoupling cap distance, via-in-pad, `250 mil` lateral antenna keepout) + optional live `.eext` pad/silk enrichment (`enrichFromLiveBridge=true`) + header-tolerant fail-closed BOM/LCSC MPN audit & live LCSC stock check. |
 | 14 | `sidecar_merge_and_simulate_patches` | Offline | Merge parallel `PatchPlan`s from specialist agents, detect inter-agent conflicts, simulate result in RAM, re-run linter, and compile ordered `oaslananka v1.30.2` tool calls. |
 | 15 | `sidecar_journal_manage` | Offline | Crash-safe JSONL idempotency journal (`status`, `is_committed`, `record_commit`, `record_fail`) for resumable serial replay. |
 | 16 | `sidecar_verify_disk_artifacts` | Offline | Verify physical `.epro` saves (ZIP magic, size, mtime, SHA-256 delta) or 2L/4L JLCPCB export directories (`GTL/G1/G2/GBL/GTS/GBS/GKO/DRL` + non-empty BOM/CPL CSVs). |
@@ -62,7 +62,7 @@ All 6 sidecar tools run **without touching the EasyEDA bridge**:
 npm install
 npm run build
 npm run typecheck
-npm test              # Runs 10 test suites / 62 Vitest tests
+npm test              # Runs 11 test suites / 64 Vitest tests
 npm run demo:svg      # Generates EE-style SVG preview
 npm run demo:verify   # Runs ERC + EE assertions on ESP32-S3 demo
 npm run pack:eext     # Builds packages/extension/dist/easyeda-ee-mcp-bridge.eext

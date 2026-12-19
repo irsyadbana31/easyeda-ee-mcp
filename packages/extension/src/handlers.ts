@@ -9,6 +9,7 @@ import {
   summarizeCheckResult,
 } from './edaHelpers.js';
 import { handlePcbBatchApply } from './pcbBatchHandler.js';
+import { handleReadPcbGeometry } from './pcbGeometryHandler.js';
 import {
   handleApplySchematicLayout,
   handleReadSchematicSnapshot,
@@ -33,6 +34,9 @@ export async function handleBridgeRequest(
 
     case 'pcb.batch_apply':
       return handlePcbBatchApply(eda, params);
+
+    case 'pcb.read_geometry':
+      return handleReadPcbGeometry(eda);
 
     case 'library.search': {
       const query = String(params?.query ?? '');

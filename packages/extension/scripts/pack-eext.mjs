@@ -65,6 +65,7 @@ function buildStandaloneCjsBundle() {
     'ext/edaHelpers.js': transpileCjs(resolve(extRoot, 'src/edaHelpers.ts')),
     'ext/schematicHandlers.js': transpileCjs(resolve(extRoot, 'src/schematicHandlers.ts')),
     'ext/pcbBatchHandler.js': transpileCjs(resolve(extRoot, 'src/pcbBatchHandler.ts')),
+    'ext/pcbGeometryHandler.js': transpileCjs(resolve(extRoot, 'src/pcbGeometryHandler.ts')),
     'ext/handlers.js': transpileCjs(resolve(extRoot, 'src/handlers.ts')),
     'ext/bridgeClient.js': transpileCjs(resolve(extRoot, 'src/bridgeClient.ts')),
     'ext/index.js': transpileCjs(resolve(extRoot, 'src/index.ts')),

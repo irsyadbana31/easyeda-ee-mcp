@@ -164,6 +164,7 @@ export interface EdaRuntime {
   pcb_PrimitiveComponent?: {
     getAll?(): Promise<unknown[]>;
     get?(id: string): Promise<unknown>;
+    getAllPadsByPrimitiveId?(id: string): Promise<unknown[]>;
     modify?(id: string, prop: Record<string, unknown>): Promise<unknown>;
     delete?(ids: string | string[]): Promise<unknown>;
   };

@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
+import type { PcbLiveGeometrySnapshot } from '@easyeda-ee-mcp/shared';
+import type { EasyEdaBridgeServer } from './bridgeServer.js';
 import {
   BoardSnapshotSchema,
   IdempotencyJournal,
@@ -30,13 +32,16 @@ function jsonResult(data: unknown, isError: boolean = false) {
   };
 }
 
-export function registerSidecarTools(server: McpServer): void {
+export function registerSidecarTools(
+  server: McpServer,
+  bridge?: EasyEdaBridgeServer,
+): void {
   // 11. sidecar_audit_snapshot
   server.registerTool(
     'sidecar_audit_snapshot',
     {
       description:
-        'Audit a BoardSnapshot offline for PCB DFM/geometry issues (pad-pair overlap & paste aperture, silkscreen GTO/GBO bounds, courtyard overlap, 90° bends, 0.5oz inner trace width, decoupling distance, via-in-pad, antenna keepout) and BOM/LCSC MPN mismatch + optional live LCSC stock check.',
+        'Audit a BoardSnapshot offline (or live-enriched via enrichFromLiveBridge=true using .eext pcb.read_geometry) for PCB DFM/geometry issues (pad-pair overlap & paste aperture, silkscreen GTO/GBO bounds, courtyard overlap, 90° bends, 0.5oz inner trace width, decoupling distance, via-in-pad, antenna keepout) and BOM/LCSC MPN mismatch + optional live LCSC stock check.',
       inputSchema: {
         snapshot: BoardSnapshotSchema,
         checkLiveStock: z.boolean().optional(),
@@ -44,6 +49,7 @@ export function registerSidecarTools(server: McpServer): void {
         minStock: z.number().int().positive().optional(),
         padGapWarnMil: z.number().positive().optional(),
         silkOverhangAllow: z.array(z.string().min(1)).optional(),
+        enrichFromLiveBridge: z.boolean().optional(),
       },
     },
     async ({
@@ -53,15 +59,65 @@ export function registerSidecarTools(server: McpServer): void {
       minStock,
       padGapWarnMil,
       silkOverhangAllow,
+      enrichFromLiveBridge,
     }) => {
       try {
-        const pcbDiagnostics = runPcbDfmLint(snapshot, {
+        let effectiveSnapshot = snapshot;
+        let liveEnrichment:
+          | {
+              applied: boolean;
+              pcbUuid?: string;
+              counts: PcbLiveGeometrySnapshot['counts'];
+              outlineBoundsMil?: PcbLiveGeometrySnapshot['outlineBoundsMil'];
+              warnings: string[];
+            }
+          | undefined;
+
+        if (enrichFromLiveBridge) {
+          if (!bridge || !bridge.getStatus().connected) {
+            return jsonResult(
+              {
+                ok: false,
+                code: 'BRIDGE_NOT_CONNECTED',
+                message:
+                  'enrichFromLiveBridge=true requires an active EasyEDA Pro .eext WebSocket connection (check ee_doctor).',
+              },
+              true,
+            );
+          }
+          const liveGeom = (await bridge.request(
+            'pcb.read_geometry',
+            undefined,
+            30_000,
+          )) as PcbLiveGeometrySnapshot;
+
+          effectiveSnapshot = {
+            ...snapshot,
+            ...(liveGeom.pads.length > 0 ? { pads: liveGeom.pads } : {}),
+            ...(liveGeom.silkTexts.length > 0 ? { silkTexts: liveGeom.silkTexts } : {}),
+            ...(snapshot.originXMil === undefined && liveGeom.outlineBoundsMil
+              ? {
+                  originXMil: liveGeom.outlineBoundsMil.minX,
+                  originYMil: liveGeom.outlineBoundsMil.minY,
+                }
+              : {}),
+          };
+          liveEnrichment = {
+            applied: true,
+            pcbUuid: liveGeom.pcbUuid,
+            counts: liveGeom.counts,
+            outlineBoundsMil: liveGeom.outlineBoundsMil,
+            warnings: liveGeom.warnings,
+          };
+        }
+
+        const pcbDiagnostics = runPcbDfmLint(effectiveSnapshot, {
           padGapWarnMil,
           silkOverhangAllow,
         });
-        const padAudit = auditPadPairs(snapshot, { padGapWarnMil });
-        const silkAudit = auditSilkBounds(snapshot, { silkOverhangAllow });
-        const bomResult = await auditBomAndStock(snapshot, {
+        const padAudit = auditPadPairs(effectiveSnapshot, { padGapWarnMil });
+        const silkAudit = auditSilkBounds(effectiveSnapshot, { silkOverhangAllow });
+        const bomResult = await auditBomAndStock(effectiveSnapshot, {
           checkLiveStock: checkLiveStock ?? false,
           strictLiveStock: strictLiveStock ?? true,
           minStock: minStock ?? 20,
@@ -84,7 +140,10 @@ export function registerSidecarTools(server: McpServer): void {
           gtoBoundsMil: silkAudit.gtoBoundsMil,
           gboBoundsMil: silkAudit.gboBoundsMil,
           allowedOverhang: silkAudit.allowedOverhang,
-          ...(snapshot.bomParseMeta ? { bomParseMeta: snapshot.bomParseMeta } : {}),
+          ...(liveEnrichment ? { liveEnrichment } : {}),
+          ...(effectiveSnapshot.bomParseMeta
+            ? { bomParseMeta: effectiveSnapshot.bomParseMeta }
+            : {}),
           diagnostics,
         });
       } catch (err) {

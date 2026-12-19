@@ -114,6 +114,54 @@ export interface PcbBatchDeferredOp {
   op: PcbPostBatchHook;
 }
 
+export interface PcbLivePadGeometry {
+  id?: string;
+  componentRef: string;
+  padNumber: string;
+  net?: string;
+  layer: 'top' | 'bottom' | 'multi';
+  xMil: number;
+  yMil: number;
+  widthMil: number;
+  heightMil: number;
+  rotationDeg: number;
+  shape: 'rect' | 'roundrect' | 'circle' | 'oval' | 'polygon';
+  throughHole?: boolean;
+  isThermalPad?: boolean;
+  pasteExpansionMil?: number;
+  hasPaste?: boolean;
+}
+
+export interface PcbLiveSilkTextGeometry {
+  id?: string;
+  text: string;
+  kind: 'free_text' | 'designator';
+  componentRef?: string;
+  layer: 'top' | 'bottom';
+  xMil: number;
+  yMil: number;
+  rotationDeg: number;
+  mirror: boolean;
+  fontSizeMil?: number;
+  strokeWidthMil?: number;
+  boundsMil?: { minX: number; minY: number; maxX: number; maxY: number };
+}
+
+export interface PcbLiveGeometrySnapshot {
+  pcbUuid?: string;
+  pads: PcbLivePadGeometry[];
+  silkTexts: PcbLiveSilkTextGeometry[];
+  outlineBoundsMil?: { minX: number; minY: number; maxX: number; maxY: number };
+  counts: {
+    components: number;
+    pads: number;
+    silkTexts: number;
+    freeSilkTexts: number;
+    designatorSilkTexts: number;
+  };
+  warnings: string[];
+}
+
 export interface PcbBatchApplyResult {
   ok: boolean;
   applied: boolean;

@@ -10,6 +10,6 @@ export function createMcpServer(bridge: EasyEdaBridgeServer): McpServer {
   });
 
   registerTools(server, bridge);
-  registerSidecarTools(server);
+  registerSidecarTools(server, bridge);
   return server;
 }
