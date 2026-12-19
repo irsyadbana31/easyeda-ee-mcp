@@ -446,8 +446,8 @@ export async function handleSchBatchApply(
   const rawSettleMs = params?.settleMs;
   const settleMs =
     typeof rawSettleMs === 'number' && Number.isFinite(rawSettleMs) && rawSettleMs >= 0
-      ? Math.min(5000, rawSettleMs)
-      : 400;
+      ? Math.min(10_000, rawSettleMs)
+      : 2000;
   const neutralizeTextOnFailure = params?.neutralizeTextOnFailure === true;
   const stopOnError = params?.stopOnError !== false;
   const rollbackOnError = params?.rollbackOnError !== false;
@@ -1390,16 +1390,22 @@ export async function handleSchBatchApply(
 
         if (!checkImmediateMatch(list)) {
           const deadline = Date.now() + settleMs;
-          let prevSig = list ? `${list.length}:${list.map(extractPrimitiveId).join(',')}` : 'null';
+          let prevSig = wireGeometrySig(list);
           let delay = Math.min(120, settleMs);
           while (Date.now() < deadline) {
             await sleep(delay);
             list = await readAllForKind(eda, kind);
             if (checkImmediateMatch(list)) break;
-            const curSig = list ? `${list.length}:${list.map(extractPrimitiveId).join(',')}` : 'null';
-            const mergedVerified =
-              addedLiveWireSegments.length > 0 && list !== null && allAddedEndpointsPresent(list);
-            if (curSig === prevSig && (mergedVerified || (list?.length ?? 0) > 0 || expectedDelta.wire <= 0)) {
+            const curSig = wireGeometrySig(list);
+            const geoChanged = curSig !== beforeWireGeoSig;
+            if (addedLiveWireSegments.length > 0) {
+              // Phase 12.1: Never exit early on stale pre-existing wires (list.length > 0).
+              // Only exit early once geometry actually changed AND all added endpoints are present.
+              if (geoChanged && list !== null && allAddedEndpointsPresent(list)) {
+                break;
+              }
+            } else if (curSig === prevSig && geoChanged) {
+              // Delete-only wire batch: geometry changed and stabilized
               break;
             }
             prevSig = curSig;

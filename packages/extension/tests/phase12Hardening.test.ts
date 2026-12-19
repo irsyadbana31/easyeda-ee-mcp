@@ -174,6 +174,54 @@ describe('Phase 12 Hardening — 2D Wire Segments, Async Wire Auto-Merge Readbac
     expect(res.readbackDelta?.warnings?.[0]).toMatch(/wire auto-merged by EasyEDA/);
   });
 
+  it('Phase 12.1: does not exit settle loop prematurely when pre-existing wires return stale unchanged list across multiple polls', async () => {
+    const existingWire = {
+      getState_PrimitiveId: () => 'w_existing_1',
+      getState_Line: () => [100, 140, 200, 140],
+      getState_Net: () => 'GND',
+    };
+    const { eda } = createBaseMockEda([]);
+    let postPollCount = 0;
+    let inPostReadback = false;
+
+    eda.sch_PrimitiveWire!.create = async () => {
+      inPostReadback = true;
+      return { getState_PrimitiveId: () => `ephemeral_${Math.random()}` };
+    };
+    eda.sch_PrimitiveWire!.getAll = async () => {
+      if (!inPostReadback) return [existingWire];
+      postPollCount++;
+      // Polls 1..3 return stale unchanged existingWire (list.length === 1 > 0!);
+      // Poll 4 finally exposes the newly indexed auto-merged wire.
+      if (postPollCount <= 3) return [existingWire];
+      return [
+        existingWire,
+        {
+          getState_PrimitiveId: () => 'w_auto_merged_2',
+          getState_Line: () => [
+            [100, 100, 200, 100],
+            [200, 100, 300, 100],
+          ],
+          getState_Net: () => 'SIG_A',
+        },
+      ];
+    };
+
+    const res = (await handleBridgeRequest(eda, 'schematic.batch_apply', {
+      settleMs: 1500,
+      ops: [
+        { index: 0, op: { op: 'add_wire', points: [100, 100, 200, 100], net: 'SIG_A' } },
+        { index: 1, op: { op: 'add_wire', points: [200, 100, 300, 100] } },
+      ],
+    })) as SchBatchApplyResult;
+
+    expect(postPollCount).toBeGreaterThanOrEqual(4);
+    expect(res.ok).toBe(true);
+    expect(res.readbackDelta?.ok).toBe(true);
+    expect(res.readbackDelta?.after.wire).toBe(2);
+    expect(res.readbackDelta?.warnings?.[0]).toMatch(/wire auto-merged by EasyEDA/);
+  });
+
   it('Rank 3: connectivityFingerprint is invariant under wire splitting/merging, 2D encoding, and redundant net labels', () => {
     const baseComps = [
       {

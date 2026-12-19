@@ -516,7 +516,7 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
         confirmWrite: z.boolean(),
         dryRun: z.boolean().optional(),
         verifyReadbackDelta: z.boolean().optional(),
-        settleMs: z.number().int().min(0).max(5000).optional(),
+        settleMs: z.number().int().min(0).max(10000).optional(),
         neutralizeTextOnFailure: z.boolean().optional(),
         stopOnError: z.boolean().optional(),
         rollbackOnError: z.boolean().optional(),
