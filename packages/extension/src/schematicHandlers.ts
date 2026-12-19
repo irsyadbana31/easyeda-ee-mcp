@@ -307,8 +307,8 @@ export async function handleReadSchematicSnapshot(
     componentCount: detailedComponents.length,
     wireCount: wires.length,
     capabilities: {
-      hasNetFlags: hasNetFlags || compDerivedFlags.length > 0,
-      hasNetPorts: hasNetPorts || compDerivedPorts.length > 0,
+      hasNetFlags: hasNetFlags || hasComponentsApi || compDerivedFlags.length > 0,
+      hasNetPorts: hasNetPorts || hasComponentsApi || compDerivedPorts.length > 0,
       hasTexts,
       hasRectangles,
       hasSheetInfo: sheets.length > 0,

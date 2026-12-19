@@ -111,6 +111,225 @@ export function extractLiveWireSegments(rawLine: unknown): {
   return { points: nums, segments };
 }
 
+export interface CanonicalWireSegment {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  net?: string;
+}
+
+export interface CanonicalWireDedupStats {
+  rawSegments: number;
+  dedupedSegments: number;
+  duplicateSegmentsRemoved: number;
+  zeroLengthSegmentsRemoved: number;
+  collinearMergedSegments: number;
+}
+
+export interface CanonicalWireDedupResult {
+  /** Deduped + collinear-unioned segments before T/cross splitting */
+  mergedSegments: CanonicalWireSegment[];
+  /** Deduped + collinear-unioned + split segments at T-junctions & cross intersections */
+  segments: CanonicalWireSegment[];
+  stats: CanonicalWireDedupStats;
+}
+
+function normWireCoord(v: number): number {
+  const r = Math.round(v * 1000) / 1000;
+  return r === 0 ? 0 : r;
+}
+
+/**
+ * Canonical undirected deduplication, collinear overlap union, and T/cross splitting
+ * for EasyEDA wire segments before schematic auditing.
+ *
+ * Groups by net so same-net EasyEDA merge duplicates/reverses/overlaps collapse cleanly
+ * while foreign-net overlaps remain distinct for `collinearWireOverlaps` detection.
+ */
+export function dedupCanonicalWireSegments(
+  rawSegments: readonly CanonicalWireSegment[],
+): CanonicalWireDedupResult {
+  const rawCount = rawSegments.length;
+  let zeroLengthSegmentsRemoved = 0;
+  let duplicateSegmentsRemoved = 0;
+  let collinearMergedSegments = 0;
+
+  interface NetGroup {
+    net?: string;
+    seen: Set<string>;
+    horiz: Map<number, Array<[number, number]>>;
+    vert: Map<number, Array<[number, number]>>;
+    diag: CanonicalWireSegment[];
+  }
+
+  const groups = new Map<string, NetGroup>();
+  const getGroup = (net?: string): NetGroup => {
+    const trimmed = typeof net === 'string' && net.trim().length > 0 ? net.trim() : undefined;
+    const key = trimmed ?? '__anon__';
+    let g = groups.get(key);
+    if (!g) {
+      g = { net: trimmed, seen: new Set(), horiz: new Map(), vert: new Map(), diag: [] };
+      groups.set(key, g);
+    }
+    return g;
+  };
+
+  for (const seg of rawSegments) {
+    let x1 = normWireCoord(seg.x1);
+    let y1 = normWireCoord(seg.y1);
+    let x2 = normWireCoord(seg.x2);
+    let y2 = normWireCoord(seg.y2);
+
+    if (x1 === x2 && y1 === y2) {
+      zeroLengthSegmentsRemoved++;
+      continue;
+    }
+
+    // Undirected lexicographic normalization
+    if (x1 > x2 || (x1 === x2 && y1 > y2)) {
+      const tx = x1;
+      const ty = y1;
+      x1 = x2;
+      y1 = y2;
+      x2 = tx;
+      y2 = ty;
+    }
+
+    const g = getGroup(seg.net);
+    const canonKey = `${x1},${y1},${x2},${y2}`;
+    if (g.seen.has(canonKey)) {
+      duplicateSegmentsRemoved++;
+      continue;
+    }
+    g.seen.add(canonKey);
+
+    if (y1 === y2) {
+      let arr = g.horiz.get(y1);
+      if (!arr) {
+        arr = [];
+        g.horiz.set(y1, arr);
+      }
+      arr.push([x1, x2]);
+    } else if (x1 === x2) {
+      let arr = g.vert.get(x1);
+      if (!arr) {
+        arr = [];
+        g.vert.set(x1, arr);
+      }
+      arr.push([y1, y2]);
+    } else {
+      g.diag.push({ x1, y1, x2, y2, ...(g.net !== undefined ? { net: g.net } : {}) });
+    }
+  }
+
+  const mergedSegments: CanonicalWireSegment[] = [];
+  const splitSegments: CanonicalWireSegment[] = [];
+
+  for (const g of groups.values()) {
+    const netProp = g.net !== undefined ? { net: g.net } : {};
+    const hSegs: Array<{ y: number; x1: number; x2: number }> = [];
+    const vSegs: Array<{ x: number; y1: number; y2: number }> = [];
+    const groupPts: Array<[number, number]> = [];
+
+    // Union strictly overlapping collinear horizontal intervals (a < prev.b)
+    for (const [y, intervals] of g.horiz.entries()) {
+      intervals.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+      const merged: Array<[number, number]> = [];
+      for (const [a, b] of intervals) {
+        const prev = merged[merged.length - 1];
+        if (prev && a < prev[1]) {
+          prev[1] = Math.max(prev[1], b);
+          collinearMergedSegments++;
+        } else {
+          merged.push([a, b]);
+        }
+      }
+      for (const [x1, x2] of merged) {
+        hSegs.push({ y, x1, x2 });
+        mergedSegments.push({ x1, y1: y, x2, y2: y, ...netProp });
+        groupPts.push([x1, y], [x2, y]);
+      }
+    }
+
+    // Union strictly overlapping collinear vertical intervals (a < prev.b)
+    for (const [x, intervals] of g.vert.entries()) {
+      intervals.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+      const merged: Array<[number, number]> = [];
+      for (const [a, b] of intervals) {
+        const prev = merged[merged.length - 1];
+        if (prev && a < prev[1]) {
+          prev[1] = Math.max(prev[1], b);
+          collinearMergedSegments++;
+        } else {
+          merged.push([a, b]);
+        }
+      }
+      for (const [y1, y2] of merged) {
+        vSegs.push({ x, y1, y2 });
+        mergedSegments.push({ x1: x, y1, x2: x, y2, ...netProp });
+        groupPts.push([x, y1], [x, y2]);
+      }
+    }
+
+    for (const d of g.diag) {
+      mergedSegments.push(d);
+      splitSegments.push(d);
+      groupPts.push([d.x1, d.y1], [d.x2, d.y2]);
+    }
+
+    // Split horizontal segments at touching endpoints (T-junctions) & interior ortho crossings (+)
+    for (const h of hSegs) {
+      const splitXs = new Set<number>([h.x1, h.x2]);
+      for (const [px, py] of groupPts) {
+        if (py === h.y && px > h.x1 && px < h.x2) {
+          splitXs.add(px);
+        }
+      }
+      for (const v of vSegs) {
+        if (v.x > h.x1 && v.x < h.x2 && h.y > v.y1 && h.y < v.y2) {
+          splitXs.add(v.x);
+        }
+      }
+      const sorted = Array.from(splitXs).sort((a, b) => a - b);
+      for (let i = 0; i + 1 < sorted.length; i++) {
+        splitSegments.push({ x1: sorted[i], y1: h.y, x2: sorted[i + 1], y2: h.y, ...netProp });
+      }
+    }
+
+    // Split vertical segments at touching endpoints (T-junctions) & interior ortho crossings (+)
+    for (const v of vSegs) {
+      const splitYs = new Set<number>([v.y1, v.y2]);
+      for (const [px, py] of groupPts) {
+        if (px === v.x && py > v.y1 && py < v.y2) {
+          splitYs.add(py);
+        }
+      }
+      for (const h of hSegs) {
+        if (h.y > v.y1 && h.y < v.y2 && v.x > h.x1 && v.x < h.x2) {
+          splitYs.add(h.y);
+        }
+      }
+      const sorted = Array.from(splitYs).sort((a, b) => a - b);
+      for (let i = 0; i + 1 < sorted.length; i++) {
+        splitSegments.push({ x1: v.x, y1: sorted[i], x2: v.x, y2: sorted[i + 1], ...netProp });
+      }
+    }
+  }
+
+  return {
+    mergedSegments,
+    segments: splitSegments,
+    stats: {
+      rawSegments: rawCount,
+      dedupedSegments: mergedSegments.length,
+      duplicateSegmentsRemoved,
+      zeroLengthSegmentsRemoved,
+      collinearMergedSegments,
+    },
+  };
+}
+
 export interface LiveNetFlag {
   primitiveId?: string;
   kind: 'power' | 'gnd';
@@ -217,6 +436,11 @@ export interface LiveAuditMetrics {
   diagonalOrOffGridWires: number;
   fourWayJunctions: number;
   collinearWireOverlaps: number;
+  rawSegments: number;
+  dedupedSegments: number;
+  duplicateSegmentsRemoved: number;
+  zeroLengthSegmentsRemoved: number;
+  collinearMergedSegments: number;
   sheetOverflows: number;
   titleBlockCollisions: number;
   zoneHeaderCount: number;

@@ -1,8 +1,10 @@
 import {
   GRID_UNIT,
   PAPER_DIMENSIONS,
+  dedupCanonicalWireSegments,
   extractLiveWireSegments,
   type AuditGrade,
+  type CanonicalWireSegment,
   type LiveAuditMetrics,
   type LiveAuditReport,
   type LiveComponent,
@@ -81,7 +83,20 @@ function isOnGrid(v: number, grid: number): boolean {
 }
 
 function ptKey(x: number, y: number): string {
-  return `${Math.round(x)},${Math.round(y)}`;
+  const rx = Math.round(x * 1000) / 1000;
+  const ry = Math.round(y * 1000) / 1000;
+  return `${rx === 0 ? 0 : rx},${ry === 0 ? 0 : ry}`;
+}
+
+function dirKey(dx: number, dy: number): string {
+  if (dx === 0 && dy < 0) return 'N';
+  if (dx === 0 && dy > 0) return 'S';
+  if (dy === 0 && dx > 0) return 'E';
+  if (dy === 0 && dx < 0) return 'W';
+  const len = Math.hypot(dx, dy);
+  const ux = Math.round((dx / len) * 1e4) / 1e4;
+  const uy = Math.round((dy / len) * 1e4) / 1e4;
+  return `D:${ux === 0 ? 0 : ux},${uy === 0 ? 0 : uy}`;
 }
 
 function segIntersectsInnerRect(s: Seg, r: Rect): boolean {
@@ -131,20 +146,33 @@ export function auditLiveSchematic(
     });
   }
 
-  // Extract wire segments (supports both explicit 4-tuple segments & legacy 1D/2D points)
-  const segs: Seg[] = [];
-  let diagonalOrOffGridWires = 0;
+  // Extract raw wire segments (supports both explicit 4-tuple segments & legacy 1D/2D points)
+  const rawSegs: CanonicalWireSegment[] = [];
   for (const w of snapshot.wires) {
     const wireSegs =
       Array.isArray(w.segments) && w.segments.length > 0
         ? w.segments
         : extractLiveWireSegments(w.points).segments;
     for (const [x1, y1, x2, y2] of wireSegs) {
-      if (x1 === x2 && y1 === y2) continue;
-      if ((x1 !== x2 && y1 !== y2) || !isOnGrid(x1, GRID_UNIT) || !isOnGrid(y1, GRID_UNIT) || !isOnGrid(x2, GRID_UNIT) || !isOnGrid(y2, GRID_UNIT)) {
-        diagonalOrOffGridWires++;
-      }
-      segs.push({ x1, y1, x2, y2, net: w.net });
+      rawSegs.push({ x1, y1, x2, y2, ...(w.net !== undefined ? { net: w.net } : {}) });
+    }
+  }
+
+  // Canonical dedup, collinear union, and T/cross splitting before audit rules
+  const dedup = dedupCanonicalWireSegments(rawSegs);
+  const mergedSegs: Seg[] = dedup.mergedSegments;
+  const segs: Seg[] = dedup.segments;
+
+  let diagonalOrOffGridWires = 0;
+  for (const s of mergedSegs) {
+    if (
+      (s.x1 !== s.x2 && s.y1 !== s.y2) ||
+      !isOnGrid(s.x1, GRID_UNIT) ||
+      !isOnGrid(s.y1, GRID_UNIT) ||
+      !isOnGrid(s.x2, GRID_UNIT) ||
+      !isOnGrid(s.y2, GRID_UNIT)
+    ) {
+      diagonalOrOffGridWires++;
     }
   }
   if (diagonalOrOffGridWires > 0) {
@@ -414,7 +442,7 @@ export function auditLiveSchematic(
 
   // 8. Wire Through Body
   let wireBodyCollisions = 0;
-  for (const s of segs) {
+  for (const s of mergedSegs) {
     for (const cb of compBBoxes) {
       if (segIntersectsInnerRect(s, cb.r)) {
         wireBodyCollisions++;
@@ -433,43 +461,67 @@ export function auditLiveSchematic(
     );
   }
 
-  // 9. 4-Way Junctions (same-net degree >= 4) & Collinear Foreign Wire Overlaps
-  const vertexNetDeg = new Map<string, Map<string, number>>();
-  const unitEdgeNets = new Map<string, Set<string>>();
-  let collinearWireOverlaps = 0;
+  // 9. 4-Way Junctions (unique incident directions >= 4 per vertex+net) & Collinear Foreign Wire Overlaps
+  const vertexNetDirs = new Map<string, Map<string, Set<string>>>();
+  const addDir = (vk: string, netKey: string, dir: string) => {
+    let nm = vertexNetDirs.get(vk);
+    if (!nm) {
+      nm = new Map();
+      vertexNetDirs.set(vk, nm);
+    }
+    let ds = nm.get(netKey);
+    if (!ds) {
+      ds = new Set();
+      nm.set(netKey, ds);
+    }
+    ds.add(dir);
+  };
+
   for (const s of segs) {
-    if (s.x1 !== s.x2 && s.y1 !== s.y2) continue;
-    const dx = Math.sign(s.x2 - s.x1) * GRID_UNIT;
-    const dy = Math.sign(s.y2 - s.y1) * GRID_UNIT;
-    const steps = Math.max(Math.abs(s.x2 - s.x1), Math.abs(s.y2 - s.y1)) / GRID_UNIT;
-    const netKey = s.net ?? '__anon__';
-    let cx = s.x1;
-    let cy = s.y1;
-    for (let i = 0; i < steps && i < 500; i++) {
-      const nx = cx + dx;
-      const ny = cy + dy;
-      const k1 = ptKey(cx, cy);
-      const k2 = ptKey(nx, ny);
-      for (const vk of [k1, k2]) {
-        if (!vertexNetDeg.has(vk)) vertexNetDeg.set(vk, new Map());
-        const nm = vertexNetDeg.get(vk)!;
-        nm.set(netKey, (nm.get(netKey) ?? 0) + 1);
-      }
-      const ek = k1 < k2 ? `${k1}|${k2}` : `${k2}|${k1}`;
-      if (!unitEdgeNets.has(ek)) unitEdgeNets.set(ek, new Set());
-      const netSet = unitEdgeNets.get(ek)!;
-      if (s.net) {
-        if (netSet.size > 0 && !netSet.has(s.net)) collinearWireOverlaps++;
-        netSet.add(s.net);
-      }
-      cx = nx;
-      cy = ny;
+    const netKey = s.net && s.net.trim().length > 0 ? s.net.trim() : '__anon__';
+    const k1 = ptKey(s.x1, s.y1);
+    const k2 = ptKey(s.x2, s.y2);
+    addDir(k1, netKey, dirKey(s.x2 - s.x1, s.y2 - s.y1));
+    addDir(k2, netKey, dirKey(s.x1 - s.x2, s.y1 - s.y2));
+  }
+
+  let fourWayJunctions = 0;
+  for (const nm of vertexNetDirs.values()) {
+    for (const dirs of nm.values()) {
+      if (dirs.size >= 4) fourWayJunctions++;
     }
   }
-  let fourWayJunctions = 0;
-  for (const nm of vertexNetDeg.values()) {
-    for (const deg of nm.values()) {
-      if (deg >= 4) fourWayJunctions++;
+
+  // Foreign-net collinear wire overlaps on deduped/merged geometry
+  let collinearWireOverlaps = 0;
+  const horizByY = new Map<number, Array<{ a: number; b: number; net: string }>>();
+  const vertByX = new Map<number, Array<{ a: number; b: number; net: string }>>();
+  for (const s of mergedSegs) {
+    const net = s.net && s.net.trim().length > 0 ? s.net.trim() : undefined;
+    if (!net) continue;
+    if (s.y1 === s.y2) {
+      let arr = horizByY.get(s.y1);
+      if (!arr) {
+        arr = [];
+        horizByY.set(s.y1, arr);
+      }
+      arr.push({ a: Math.min(s.x1, s.x2), b: Math.max(s.x1, s.x2), net });
+    } else if (s.x1 === s.x2) {
+      let arr = vertByX.get(s.x1);
+      if (!arr) {
+        arr = [];
+        vertByX.set(s.x1, arr);
+      }
+      arr.push({ a: Math.min(s.y1, s.y2), b: Math.max(s.y1, s.y2), net });
+    }
+  }
+  for (const list of [...horizByY.values(), ...vertByX.values()]) {
+    for (let i = 0; i < list.length; i++) {
+      for (let j = i + 1; j < list.length; j++) {
+        if (list[i].net !== list[j].net && Math.max(list[i].a, list[j].a) < Math.min(list[i].b, list[j].b)) {
+          collinearWireOverlaps++;
+        }
+      }
     }
   }
   if (fourWayJunctions > 0 || collinearWireOverlaps > 0) {
@@ -571,6 +623,11 @@ export function auditLiveSchematic(
       diagonalOrOffGridWires,
       fourWayJunctions,
       collinearWireOverlaps,
+      rawSegments: dedup.stats.rawSegments,
+      dedupedSegments: dedup.stats.dedupedSegments,
+      duplicateSegmentsRemoved: dedup.stats.duplicateSegmentsRemoved,
+      zeroLengthSegmentsRemoved: dedup.stats.zeroLengthSegmentsRemoved,
+      collinearMergedSegments: dedup.stats.collinearMergedSegments,
       sheetOverflows,
       titleBlockCollisions,
       zoneHeaderCount,
