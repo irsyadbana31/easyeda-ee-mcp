@@ -66,13 +66,14 @@ describe('MCP Server & WebSocket Bridge Integration', () => {
     return ws;
   }
 
-  it('registers 16 focused MCP tools (10 core EE + 6 sidecar)', async () => {
+  it('registers 17 focused MCP tools (11 core EE + 6 sidecar)', async () => {
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
     expect(names).toEqual([
       'ee_apply_schematic',
       'ee_audit_live_schematic',
       'ee_batch_pcb_ops',
+      'ee_batch_sch_ops',
       'ee_doctor',
       'ee_layout_schematic',
       'ee_read_live_schematic',
@@ -87,6 +88,66 @@ describe('MCP Server & WebSocket Bridge Integration', () => {
       'sidecar_parse_jlcpcb_csvs',
       'sidecar_verify_disk_artifacts',
     ]);
+  });
+
+  it('forwards ee_batch_sch_ops over WS bridge and signals isError=true on failure', async () => {
+    const ws = await connectMockEasyEda();
+    ws.on('message', (raw) => {
+      const req = JSON.parse(raw.toString()) as BridgeRequest;
+      if (req.type === 'request' && req.method === 'schematic.batch_apply') {
+        ws.send(
+          JSON.stringify({
+            type: 'response',
+            id: req.id,
+            ok: true,
+            result: {
+              ok: false,
+              applied: false,
+              totalOps: 1,
+              executedCount: 1,
+              okCount: 0,
+              skippedCount: 0,
+              failedCount: 1,
+              failedAtIndex: 0,
+              failedOp: 'add_wire',
+              rolledBackCount: 0,
+              rollbackErrors: [],
+              totalDurationMs: 2,
+              results: [
+                {
+                  index: 0,
+                  op: 'add_wire',
+                  status: 'failed',
+                  error: 'Non-orthogonal wire rejected',
+                  durationMs: 2,
+                },
+              ],
+            },
+          }),
+        );
+      }
+    });
+
+    const denied = await client.callTool({
+      name: 'ee_batch_sch_ops',
+      arguments: {
+        confirmWrite: false,
+        ops: [{ op: 'add_wire', points: [100, 100, 200, 100], net: 'NET1' }],
+      },
+    });
+    expect(denied.isError).toBe(true);
+
+    const failed = await client.callTool({
+      name: 'ee_batch_sch_ops',
+      arguments: {
+        confirmWrite: true,
+        ops: [{ op: 'add_wire', points: [100, 100, 150, 150], net: 'BAD' }],
+      },
+    });
+    expect(failed.isError).toBe(true);
+    const parsed = JSON.parse((failed.content as Array<{ text: string }>)[0].text);
+    expect(parsed.ok).toBe(false);
+    expect(parsed.failedOp).toBe('add_wire');
   });
 
   it('guards ee_batch_pcb_ops with IdempotencyJournal and skips committed ops on resume', async () => {

@@ -1,6 +1,6 @@
 # easyeda-ee-mcp
 
-EE-grade schematic layout engine, live EE quality auditor, circuit verifier, transactional batch PCB engine, 0-lock PCB/BOM multi-agent sidecar for `oaslananka/easyeda-mcp-pro` (`v1.30.2`), **16-tool MCP server** (`stdio`), and EasyEDA Pro V4 connector (`.eext`) — **MIT licensed**.
+EE-grade schematic layout engine, live EE quality auditor, transactional batch schematic & PCB engines, circuit verifier, 0-lock PCB/BOM multi-agent sidecar for `oaslananka/easyeda-mcp-pro` (`v1.30.2`), **17-tool MCP server** (`stdio`), and EasyEDA Pro V4 connector (`.eext`) — **MIT licensed**.
 
 Instead of letting an LLM guess raw `(x, y)` coordinates (which produces overlapping wires and "AI-looking" pin-stub soup), this project provides two complementary capabilities:
 
@@ -13,7 +13,7 @@ Instead of letting an LLM guess raw `(x, y)` coordinates (which produces overlap
 AI Agent (Blueprint JSON or BoardSnapshot — NO raw X,Y guessing)
    │
    ▼
-@easyeda-ee-mcp/mcp-server  → 16 focused MCP tools (stdio) + WS Bridge (127.0.0.1:8765)
+@easyeda-ee-mcp/mcp-server  → 17 focused MCP tools (stdio) + WS Bridge (127.0.0.1:8765)
    │
    ├──▶ @easyeda-ee-mcp/shared       → Zod SchematicBlueprint DSL, LayoutIR, Bridge & Snapshot schemas
    ├──▶ @easyeda-ee-mcp/ee-layout    → Deterministic 100-mil EE Layout Engine + SVG Renderer
@@ -26,9 +26,9 @@ See also:
 - [docs/agy-parallel-oaslananka-playbook.md](./docs/agy-parallel-oaslananka-playbook.md) — Parallel multi-agent workflow alongside `oaslananka v1.30.2`.
 - [workflows/parallel_pcb_audit_patch.py](./workflows/parallel_pcb_audit_patch.py) — `run_workflow` script orchestrating 3 parallel specialist agents (`BOM_Protection_Agent`, `RF_EMC_Placement_Agent`, `Routing_DFM_Agent`).
 
-## MCP Tool Reference (16 Tools)
+## MCP Tool Reference (17 Tools)
 
-### Core EE Schematic & Batch PCB Tools (10)
+### Core EE Schematic & Batch PCB/Schematic Tools (11)
 
 | # | Tool | Mode | Description |
 | :--- | :--- | :--- | :--- |
@@ -40,8 +40,9 @@ See also:
 | 6 | `ee_apply_schematic` | `.eext` Bridge | Verify + layout + write `SchematicBlueprint` to live EasyEDA Pro (`confirmWrite=true`, 0 errors required). |
 | 7 | `ee_search_library` | `.eext` Bridge | Search components/devices in connected EasyEDA Pro / LCSC library. |
 | 8 | `ee_run_checks_and_export` | `.eext` Bridge | Run native EasyEDA ERC/DRC, save, or export BOM/Gerber/Netlist/PDF (`confirmAction=true` for save/export). |
-| 9 | `ee_audit_live_schematic` | Offline / `.eext` | Score a live EasyEDA schematic (or offline snapshot) `0–100` (Grade `A–F`) against 11 EE drafting rules (pin-stub soup, horizontal power passives, IC GND label walls, NC net shorts, collisions, sheet/title-block overflow). |
+| 9 | `ee_audit_live_schematic` | Offline / `.eext` | Score a live EasyEDA schematic (or offline snapshot) `0–100` (Grade `A–F`) against 11 EE drafting rules, plus optional PADS (`.asc`) netlist topological parity diff (`baselineNetlist` vs `candidateNetlist`). |
 | 10 | `ee_batch_pcb_ops` | `.eext` Bridge | Execute up to 1,000 PCB operations (`move_component`, `delete_primitives`, `add_track`, `add_via`, `add_text`, `modify_text`, `list_teardrops`, `delete_teardrops`, `drc`) in 1 transactional batch inside EasyEDA Pro (`120s` timeout) with LIFO rollback on failure, post-batch `onSuccess` hooks (`rebuild_pours`, `save` — automatically lifted outside rollback scope), and optional JSONL `IdempotencyJournal` resume. |
+| 11 | `ee_batch_sch_ops` | `.eext` Bridge | Execute up to 1,000 schematic operations (`delete_primitives`, `move_component` with rotation/mirror, `add_wire` without false-positive crossing blocks, `add_netflag`, `add_netport`, `add_rectangle`, `add_text`, `add_junction`, `add_noconnect`, `erc`) in 1 transactional batch inside EasyEDA Pro (`120s` timeout) with LIFO rollback, post-batch `onSuccess` hooks (`erc`, `audit`, `save`), `sch_PrimitiveText.delete` readback probe, and optional JSONL `IdempotencyJournal` resume. |
 
 ### Multi-Agent PCB & BOM Sidecar Tools (6)
 
@@ -49,12 +50,12 @@ All 6 sidecar tools run **without touching the EasyEDA bridge**:
 
 | # | Tool | Mode | Description |
 | :--- | :--- | :--- | :--- |
-| 11 | `sidecar_import_placement_context` | Offline | Convert raw `easyeda_pcb_placement_context` JSON (`oaslananka v1.30.2`) into a normalized `BoardSnapshot` (optionally merging `bomCsvPath` / `pickPlaceCsvPath`). |
-| 12 | `sidecar_parse_jlcpcb_csvs` | Offline | Parse exported EasyEDA BOM CSV + Pick-and-Place CSV on disk into a `BoardSnapshot`. |
-| 13 | `sidecar_audit_snapshot` | Offline / `.eext` / LCSC | Offline PCB DFM/EMC lint (pad-pair overlap & paste aperture including same-net, mirror-aware GTO/GBO silk bounds with allowlist, courtyard overlap, `90°` trace bends, `0.5 oz` inner-layer trace width, `>160 mil` decoupling cap distance, via-in-pad, `250 mil` lateral antenna keepout) + optional live `.eext` pad/silk enrichment (`enrichFromLiveBridge=true`) + header-tolerant fail-closed BOM/LCSC MPN audit & live LCSC stock check. |
-| 14 | `sidecar_merge_and_simulate_patches` | Offline | Merge parallel `PatchPlan`s from specialist agents, detect inter-agent conflicts, simulate result in RAM, re-run linter, and compile ordered `oaslananka v1.30.2` tool calls. |
-| 15 | `sidecar_journal_manage` | Offline | Crash-safe JSONL idempotency journal (`status`, `is_committed`, `record_commit`, `record_fail`) for resumable serial replay. |
-| 16 | `sidecar_verify_disk_artifacts` | Offline | Verify physical `.epro` saves (ZIP magic, size, mtime, SHA-256 delta) or 2L/4L JLCPCB export directories (`GTL/G1/G2/GBL/GTS/GBS/GKO/DRL` + non-empty BOM/CPL CSVs). |
+| 12 | `sidecar_import_placement_context` | Offline | Convert raw `easyeda_pcb_placement_context` JSON (`oaslananka v1.30.2`) into a normalized `BoardSnapshot` (optionally merging `bomCsvPath` / `pickPlaceCsvPath`). |
+| 13 | `sidecar_parse_jlcpcb_csvs` | Offline | Parse exported EasyEDA BOM CSV + Pick-and-Place CSV on disk into a `BoardSnapshot`. |
+| 14 | `sidecar_audit_snapshot` | Offline / `.eext` / LCSC | Offline PCB DFM/EMC lint (pad-pair overlap & paste aperture including same-net, mirror-aware GTO/GBO silk bounds with allowlist, courtyard overlap, `90°` trace bends, `0.5 oz` inner-layer trace width, `>160 mil` decoupling cap distance, via-in-pad, `250 mil` lateral antenna keepout) + optional live `.eext` pad/silk enrichment (`enrichFromLiveBridge=true`) + header-tolerant fail-closed BOM/LCSC MPN audit & live LCSC stock check. |
+| 15 | `sidecar_merge_and_simulate_patches` | Offline | Merge parallel `PatchPlan`s from specialist agents, detect inter-agent conflicts, simulate result in RAM, re-run linter, and compile ordered `oaslananka v1.30.2` tool calls. |
+| 16 | `sidecar_journal_manage` | Offline | Crash-safe JSONL idempotency journal (`status`, `is_committed`, `record_commit`, `record_fail`) for resumable serial replay. |
+| 17 | `sidecar_verify_disk_artifacts` | Offline | Verify physical `.epro` saves (ZIP magic, size, mtime, SHA-256 delta) or 2L/4L JLCPCB export directories (`GTL/G1/G2/GBL/GTS/GBS/GKO/DRL` + non-empty BOM/CPL CSVs). |
 
 ## Build & Verification
 
@@ -62,7 +63,7 @@ All 6 sidecar tools run **without touching the EasyEDA bridge**:
 npm install
 npm run build
 npm run typecheck
-npm test              # Runs 11 test suites / 64 Vitest tests
+npm test              # Runs 12 test suites / 72 Vitest tests
 npm run demo:svg      # Generates EE-style SVG preview
 npm run demo:verify   # Runs ERC + EE assertions on ESP32-S3 demo
 npm run pack:eext     # Builds packages/extension/dist/easyeda-ee-mcp-bridge.eext

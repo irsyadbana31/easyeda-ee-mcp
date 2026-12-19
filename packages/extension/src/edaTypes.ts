@@ -154,6 +154,20 @@ export interface EdaRuntime {
     create?(line: number[]): Promise<unknown>;
     delete?(ids: string | string[]): Promise<unknown>;
   };
+  sch_PrimitiveRectangle?: {
+    getAll?(): Promise<unknown[]>;
+    create?(
+      topLeftX: number,
+      topLeftY: number,
+      width: number,
+      height: number,
+      cornerRadius?: number,
+      lineWidth?: number,
+      lineType?: unknown,
+      color?: string,
+    ): Promise<unknown>;
+    delete?(ids: string | string[]): Promise<unknown>;
+  };
   sch_Drc?: {
     check?(strict?: boolean, userInterface?: boolean): Promise<unknown>;
   };

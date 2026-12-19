@@ -50,6 +50,7 @@ function buildStandaloneCjsBundle() {
     'shared/layoutIr.js': transpileCjs(resolve(repoRoot, 'packages/shared/src/layoutIr.ts')),
     'shared/liveSchematicTypes.js': transpileCjs(resolve(repoRoot, 'packages/shared/src/liveSchematicTypes.ts')),
     'shared/pcbBatchTypes.js': transpileCjs(resolve(repoRoot, 'packages/shared/src/pcbBatchTypes.ts')),
+    'shared/schBatchTypes.js': transpileCjs(resolve(repoRoot, 'packages/shared/src/schBatchTypes.ts')),
 
     'ee-layout/symbolGeometry.js': transpileCjs(resolve(repoRoot, 'packages/ee-layout/src/symbolGeometry.ts')),
     'ee-layout/subcircuitIdioms.js': transpileCjs(resolve(repoRoot, 'packages/ee-layout/src/subcircuitIdioms.ts')),
@@ -64,6 +65,7 @@ function buildStandaloneCjsBundle() {
     'ext/runtimeShim.js': transpileCjs(resolve(extRoot, 'src/runtimeShim.ts')),
     'ext/edaHelpers.js': transpileCjs(resolve(extRoot, 'src/edaHelpers.ts')),
     'ext/schematicHandlers.js': transpileCjs(resolve(extRoot, 'src/schematicHandlers.ts')),
+    'ext/schBatchHandler.js': transpileCjs(resolve(extRoot, 'src/schBatchHandler.ts')),
     'ext/pcbBatchHandler.js': transpileCjs(resolve(extRoot, 'src/pcbBatchHandler.ts')),
     'ext/pcbGeometryHandler.js': transpileCjs(resolve(extRoot, 'src/pcbGeometryHandler.ts')),
     'ext/handlers.js': transpileCjs(resolve(extRoot, 'src/handlers.ts')),
@@ -88,7 +90,8 @@ ${modEntries},
         require("shared/bridgeProtocol.js"),
         require("shared/layoutIr.js"),
         require("shared/liveSchematicTypes.js"),
-        require("shared/pcbBatchTypes.js")
+        require("shared/pcbBatchTypes.js"),
+        require("shared/schBatchTypes.js")
       );
     },
     "@easyeda-ee-mcp/ee-layout": function (require, module, exports) {

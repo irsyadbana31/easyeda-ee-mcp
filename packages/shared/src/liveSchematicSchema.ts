@@ -22,9 +22,11 @@ export const LiveComponentSchema = z.object({
   ref: z.string(),
   value: z.string(),
   lcsc: z.string().optional(),
+  componentType: z.string().optional(),
   x: z.number(),
   y: z.number(),
   rotation: z.number().optional(),
+  mirror: z.boolean().optional(),
   bbox: RectSchema.optional(),
   refBBox: RectSchema.optional(),
   valueBBox: RectSchema.optional(),
@@ -32,11 +34,13 @@ export const LiveComponentSchema = z.object({
 });
 
 export const LiveWireSchema = z.object({
+  primitiveId: z.string().optional(),
   points: z.array(z.number()),
   net: z.string().optional(),
 });
 
 export const LiveNetFlagSchema = z.object({
+  primitiveId: z.string().optional(),
   kind: z.enum(['power', 'gnd']),
   net: z.string(),
   x: z.number(),
@@ -45,6 +49,7 @@ export const LiveNetFlagSchema = z.object({
 });
 
 export const LiveNetPortSchema = z.object({
+  primitiveId: z.string().optional(),
   net: z.string(),
   x: z.number(),
   y: z.number(),
@@ -54,10 +59,29 @@ export const LiveNetPortSchema = z.object({
 });
 
 export const LiveTextSchema = z.object({
+  primitiveId: z.string().optional(),
   text: z.string(),
   x: z.number(),
   y: z.number(),
+  rotation: z.number().optional(),
   bbox: RectSchema.optional(),
+});
+
+export const LiveRectangleSchema = z.object({
+  primitiveId: z.string().optional(),
+  x: z.number(),
+  y: z.number(),
+  width: z.number(),
+  height: z.number(),
+  strokeWidth: z.number().optional(),
+});
+
+export const LiveSheetFrameSchema = z.object({
+  primitiveId: z.string().optional(),
+  name: z.string().optional(),
+  x: z.number(),
+  y: z.number(),
+  rotation: z.number().optional(),
 });
 
 export const LiveSchematicSnapshotSchema = z.object({
@@ -76,14 +100,17 @@ export const LiveSchematicSnapshotSchema = z.object({
       hasNetFlags: z.boolean(),
       hasNetPorts: z.boolean(),
       hasTexts: z.boolean(),
+      hasRectangles: z.boolean().optional(),
       hasSheetInfo: z.boolean(),
     })
     .optional(),
   components: z.array(LiveComponentSchema),
+  sheets: z.array(LiveSheetFrameSchema).optional(),
   wires: z.array(LiveWireSchema),
   netFlags: z.array(LiveNetFlagSchema),
   netPorts: z.array(LiveNetPortSchema),
   texts: z.array(LiveTextSchema),
-  junctions: z.array(z.object({ x: z.number(), y: z.number() })).optional(),
-  noConnects: z.array(z.object({ x: z.number(), y: z.number() })).optional(),
+  rectangles: z.array(LiveRectangleSchema).optional(),
+  junctions: z.array(z.object({ primitiveId: z.string().optional(), x: z.number(), y: z.number() })).optional(),
+  noConnects: z.array(z.object({ primitiveId: z.string().optional(), x: z.number(), y: z.number() })).optional(),
 });

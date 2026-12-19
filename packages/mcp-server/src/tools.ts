@@ -5,16 +5,22 @@ import { z } from 'zod';
 import {
   LiveSchematicSnapshotSchema,
   PcbBatchOpSchema,
+  SchBatchOpSchema,
+  SchPostBatchHookSchema,
   SchematicBlueprintSchema,
   type IndexedPcbBatchOp,
+  type IndexedSchBatchOp,
   type LiveSchematicSnapshot,
   type PcbBatchApplyResult,
   type PcbBatchOpResult,
+  type SchBatchApplyResult,
+  type SchBatchOpResult,
 } from '@easyeda-ee-mcp/shared';
 import { IdempotencyJournal, computeStepHash } from '@easyeda-ee-mcp/sidecar';
 import { layoutSchematic, renderSchematicSvg } from '@easyeda-ee-mcp/ee-layout';
 import {
   auditLiveSchematic,
+  diffPadsNetlists,
   formatVerificationReport,
   verifySchematic,
 } from '@easyeda-ee-mcp/ee-verifier';
@@ -338,14 +344,16 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
     'ee_audit_live_schematic',
     {
       description:
-        'Audit a live EasyEDA Pro schematic (or an offline LiveSchematicSnapshot) for EE drafting quality: pin-stub soup, horizontal power passives, IC GND label walls, NC net shorts, component/label/wire collisions, 4-way junctions, and sheet/title-block overflow.',
+        'Audit a live EasyEDA Pro schematic (or an offline LiveSchematicSnapshot) for EE drafting quality: pin-stub soup, horizontal power passives, IC GND label walls, NC net shorts, component/label/wire collisions, 4-way junctions, sheet/title-block overflow, and optional PADS (.asc) netlist parity diff.',
       inputSchema: {
         snapshot: LiveSchematicSnapshotSchema.optional(),
         paper: z.enum(['A4', 'A3', 'A2']).optional(),
         maxStubSoupRatio: z.number().min(0).max(1).optional(),
+        baselineNetlist: z.string().optional(),
+        candidateNetlist: z.string().optional(),
       },
     },
-    async ({ snapshot, paper, maxStubSoupRatio }) => {
+    async ({ snapshot, paper, maxStubSoupRatio, baselineNetlist, candidateNetlist }) => {
       try {
         const targetSnapshot = snapshot
           ? (snapshot as LiveSchematicSnapshot)
@@ -354,7 +362,11 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
           paper,
           maxStubSoupRatio,
         });
-        return jsonResult(report);
+        const netlistParity =
+          baselineNetlist && candidateNetlist
+            ? diffPadsNetlists(baselineNetlist, candidateNetlist)
+            : undefined;
+        return jsonResult(netlistParity ? { ...report, netlistParity } : report);
       } catch (err) {
         return formatErrorResult(err);
       }
@@ -473,6 +485,156 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
           (a, b) => a.index - b.index,
         );
         const finalReport: PcbBatchApplyResult = {
+          ...remote,
+          totalOps: ops.length,
+          skippedCount: skippedResults.length,
+          results: mergedResults,
+        };
+
+        return jsonResult(finalReport, !finalReport.ok);
+      } catch (err) {
+        return formatErrorResult(err);
+      }
+    },
+  );
+
+  // 19. ee_batch_sch_ops
+  server.registerTool(
+    'ee_batch_sch_ops',
+    {
+      description:
+        'Execute up to 1000 schematic operations (delete_primitives, move_component with rotation/mirror, add_wire without false-positive crossing blocks, add_netflag, add_netport, add_rectangle, add_text, add_junction, add_noconnect, erc, plus post-batch hooks erc/audit/save) in a single transactional batch inside EasyEDA Pro with LIFO rollback and optional JSONL IdempotencyJournal resume.',
+      inputSchema: {
+        ops: z.array(SchBatchOpSchema).min(1).max(1000),
+        confirmWrite: z.boolean(),
+        stopOnError: z.boolean().optional(),
+        rollbackOnError: z.boolean().optional(),
+        onSuccess: z.array(SchPostBatchHookSchema).optional(),
+        journalPath: z.string().min(1).optional(),
+        sheetUuid: z.string().min(1).optional(),
+        batchId: z.string().min(1).optional(),
+      },
+    },
+    async ({
+      ops,
+      confirmWrite,
+      stopOnError,
+      rollbackOnError,
+      onSuccess,
+      journalPath,
+      sheetUuid,
+      batchId,
+    }) => {
+      try {
+        if (!confirmWrite) {
+          return jsonResult(
+            {
+              ok: false,
+              applied: false,
+              reason: 'CONFIRM_WRITE_REQUIRED',
+              message: 'Set confirmWrite=true to execute ee_batch_sch_ops.',
+            },
+            true,
+          );
+        }
+
+        const useJournal = Boolean(journalPath && sheetUuid);
+        const journal = useJournal ? new IdempotencyJournal(journalPath!) : null;
+        const prefix = batchId ?? 'sch-batch';
+
+        const skippedResults: SchBatchOpResult[] = [];
+        const pendingOps: IndexedSchBatchOp[] = [];
+        const opHashByIndex = new Map<number, string>();
+
+        for (let i = 0; i < ops.length; i++) {
+          const op = ops[i];
+          if (journal && sheetUuid) {
+            const opHash = computeStepHash(sheetUuid, `${prefix}:${i}`, op as Record<string, unknown>);
+            opHashByIndex.set(i, opHash);
+            if (journal.isCommitted(opHash)) {
+              skippedResults.push({
+                index: i,
+                op: op.op,
+                status: 'skipped_committed',
+                detail: 'already committed in journal',
+                durationMs: 0,
+              });
+              continue;
+            }
+          }
+          pendingOps.push({ index: i, op });
+        }
+
+        if (pendingOps.length === 0) {
+          const allSkipped: SchBatchApplyResult = {
+            ok: true,
+            applied: true,
+            totalOps: ops.length,
+            executedCount: 0,
+            okCount: 0,
+            skippedCount: skippedResults.length,
+            failedCount: 0,
+            rolledBackCount: 0,
+            rollbackErrors: [],
+            totalDurationMs: 0,
+            results: skippedResults,
+          };
+          return jsonResult(allSkipped);
+        }
+
+        const remote = (await bridge.request(
+          'schematic.batch_apply',
+          {
+            ops: pendingOps,
+            stopOnError: stopOnError ?? true,
+            rollbackOnError: rollbackOnError ?? true,
+            ...(onSuccess && onSuccess.length > 0 ? { onSuccess } : {}),
+          },
+          120_000,
+        )) as SchBatchApplyResult;
+
+        // If onSuccess included 'audit', evaluate the captured snapshot via auditLiveSchematic
+        if (remote.hookResults) {
+          for (const hr of remote.hookResults) {
+            if (
+              hr.hook === 'audit' &&
+              hr.ok &&
+              hr.data &&
+              typeof hr.data === 'object' &&
+              'snapshot' in (hr.data as Record<string, unknown>)
+            ) {
+              const snap = (hr.data as { snapshot: LiveSchematicSnapshot }).snapshot;
+              const auditReport = auditLiveSchematic(snap);
+              hr.detail = `grade=${auditReport.grade} score=${auditReport.score} errors=${auditReport.errorCount} warnings=${auditReport.warningCount}`;
+              hr.data = {
+                grade: auditReport.grade,
+                score: auditReport.score,
+                passed: auditReport.passed,
+                errorCount: auditReport.errorCount,
+                warningCount: auditReport.warningCount,
+                metrics: auditReport.metrics,
+              };
+            }
+          }
+        }
+
+        if (journal && sheetUuid) {
+          const shouldCommitOk = remote.ok || (rollbackOnError === false && remote.rolledBackCount === 0);
+          for (const r of remote.results) {
+            const opHash = opHashByIndex.get(r.index);
+            if (!opHash) continue;
+            if (r.status === 'ok' && shouldCommitOk) {
+              journal.record(sheetUuid, `${prefix}:${r.index}`, opHash, 'committed', r.detail);
+            } else if (r.status === 'failed') {
+              journal.record(sheetUuid, `${prefix}:${r.index}`, opHash, 'failed', r.error);
+            }
+          }
+        }
+
+        const mergedResults = [...skippedResults, ...remote.results].sort(
+          (a, b) => a.index - b.index,
+        );
+        const finalReport: SchBatchApplyResult = {
           ...remote,
           totalOps: ops.length,
           skippedCount: skippedResults.length,

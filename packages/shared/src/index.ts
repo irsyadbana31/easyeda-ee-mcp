@@ -7,3 +7,5 @@ export * from './liveSchematicTypes.js';
 export * from './liveSchematicSchema.js';
 export * from './pcbBatchTypes.js';
 export * from './pcbBatchSchema.js';
+export * from './schBatchTypes.js';
+export * from './schBatchSchema.js';

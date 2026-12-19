@@ -4,7 +4,9 @@ import {
   type LayoutResult,
   type LiveNetFlag,
   type LiveNetPort,
+  type LiveRectangle,
   type LiveSchematicSnapshot,
+  type LiveSheetFrame,
   type LiveText,
   type LiveWire,
   type MeasuredSymbolGeometry,
@@ -41,10 +43,12 @@ export async function handleReadSchematicSnapshot(eda: EdaRuntime) {
   const hasNetFlags = typeof eda.sch_PrimitiveNetFlag?.getAll === 'function';
   const hasNetPorts = typeof eda.sch_PrimitiveNetPort?.getAll === 'function';
   const hasTexts = typeof eda.sch_PrimitiveText?.getAll === 'function';
+  const hasRectangles = typeof eda.sch_PrimitiveRectangle?.getAll === 'function';
 
   const rawFlags = hasNetFlags ? await eda.sch_PrimitiveNetFlag!.getAll!() : [];
   const rawPorts = hasNetPorts ? await eda.sch_PrimitiveNetPort!.getAll!() : [];
   const rawTexts = hasTexts ? await eda.sch_PrimitiveText!.getAll!() : [];
+  const rawRects = hasRectangles ? await eda.sch_PrimitiveRectangle!.getAll!() : [];
   const rawJunctions = eda.sch_PrimitiveJunction?.getAll
     ? await eda.sch_PrimitiveJunction.getAll()
     : [];
@@ -53,8 +57,54 @@ export async function handleReadSchematicSnapshot(eda: EdaRuntime) {
     : [];
 
   const detailedComponents = [];
+  const sheets: LiveSheetFrame[] = [];
+  const compDerivedFlags: LiveNetFlag[] = [];
+  const compDerivedPorts: LiveNetPort[] = [];
+
   for (const rawComp of rawComps) {
     const comp = normalizeComponent(rawComp);
+    const kind = (comp.componentType ?? '').toLowerCase();
+
+    if (kind === 'sheet' || kind === 'sheetframe' || kind === 'titleblock') {
+      sheets.push({
+        primitiveId: comp.primitiveId || undefined,
+        name: comp.name ?? comp.designator,
+        x: comp.x,
+        y: comp.y,
+        rotation: comp.rotation,
+      });
+      continue;
+    }
+
+    if (kind === 'netflag' || kind === 'net_flag' || kind === 'power' || kind === 'gnd') {
+      const idStr = String(
+        safeReadState(rawComp, 'Identification') ?? comp.name ?? comp.designator ?? 'Power',
+      );
+      const net = String(safeReadState(rawComp, 'Net') ?? comp.name ?? '');
+      compDerivedFlags.push({
+        primitiveId: comp.primitiveId || undefined,
+        kind: /ground|gnd/i.test(idStr) || /gnd/i.test(net) ? 'gnd' : 'power',
+        net,
+        x: comp.x,
+        y: comp.y,
+        rotation: comp.rotation,
+      });
+      continue;
+    }
+
+    if (kind === 'netport' || kind === 'net_port') {
+      const net = String(safeReadState(rawComp, 'Net') ?? comp.name ?? '');
+      compDerivedPorts.push({
+        primitiveId: comp.primitiveId || undefined,
+        net,
+        x: comp.x,
+        y: comp.y,
+        rotation: comp.rotation,
+        direction: comp.rotation === 180 ? 'left' : 'right',
+      });
+      continue;
+    }
+
     const rawPins =
       eda.sch_PrimitiveComponent?.getAllPinsByPrimitiveId && comp.primitiveId
         ? await eda.sch_PrimitiveComponent.getAllPinsByPrimitiveId(comp.primitiveId)
@@ -72,11 +122,14 @@ export async function handleReadSchematicSnapshot(eda: EdaRuntime) {
           }
         : { x: comp.x - 10, y: comp.y - 10, width: 20, height: 20 };
 
+    const rawMirror = safeReadState(rawComp, 'Mirror');
+
     detailedComponents.push({
       ...comp,
       ref: comp.designator ?? comp.name ?? comp.primitiveId,
       value: comp.name ?? '',
       lcsc: comp.supplierId,
+      ...(typeof rawMirror === 'boolean' ? { mirror: rawMirror } : {}),
       bbox,
       pins: pins.map((p) => ({
         number: p.pinNumber,
@@ -92,65 +145,108 @@ export async function handleReadSchematicSnapshot(eda: EdaRuntime) {
     const line = safeReadState(rw, 'Line') ?? safeReadState(rw, 'Points') ?? [];
     const net = safeReadState(rw, 'Net');
     return {
+      primitiveId: extractPrimitiveId(rw),
       points: Array.isArray(line) ? (line.filter((n) => typeof n === 'number') as number[]) : [],
       net: typeof net === 'string' ? net : undefined,
     };
   });
 
-  const netFlags: LiveNetFlag[] = rawFlags.map((rf) => {
+  const flagSeenIds = new Set<string>();
+  const netFlags: LiveNetFlag[] = [];
+  for (const rf of rawFlags) {
+    const pid = extractPrimitiveId(rf);
+    if (pid) flagSeenIds.add(pid);
     const id = String(safeReadState(rf, 'Identification') ?? safeReadState(rf, 'Kind') ?? 'Power');
     const net = String(safeReadState(rf, 'Net') ?? '');
     const x = Number(safeReadState(rf, 'X') ?? 0);
     const y = Number(safeReadState(rf, 'Y') ?? 0);
     const rotation = safeReadState(rf, 'Rotation');
-    return {
+    netFlags.push({
+      primitiveId: pid,
       kind: /ground|gnd/i.test(id) ? 'gnd' : 'power',
       net,
       x,
       y,
       rotation: typeof rotation === 'number' ? rotation : undefined,
-    };
-  });
+    });
+  }
+  for (const cf of compDerivedFlags) {
+    if (!cf.primitiveId || !flagSeenIds.has(cf.primitiveId)) {
+      netFlags.push(cf);
+    }
+  }
 
-  const netPorts: LiveNetPort[] = rawPorts.map((rp) => {
+  const portSeenIds = new Set<string>();
+  const netPorts: LiveNetPort[] = [];
+  for (const rp of rawPorts) {
+    const pid = extractPrimitiveId(rp);
+    if (pid) portSeenIds.add(pid);
     const net = String(safeReadState(rp, 'Net') ?? '');
     const x = Number(safeReadState(rp, 'X') ?? 0);
     const y = Number(safeReadState(rp, 'Y') ?? 0);
     const rotation = safeReadState(rp, 'Rotation');
-    return {
+    netPorts.push({
+      primitiveId: pid,
       net,
       x,
       y,
       rotation: typeof rotation === 'number' ? rotation : undefined,
       direction: rotation === 180 ? 'left' : 'right',
+    });
+  }
+  for (const cp of compDerivedPorts) {
+    if (!cp.primitiveId || !portSeenIds.has(cp.primitiveId)) {
+      netPorts.push(cp);
+    }
+  }
+
+  const texts: LiveText[] = rawTexts.map((rt) => {
+    const rot = safeReadState(rt, 'Rotation');
+    return {
+      primitiveId: extractPrimitiveId(rt),
+      text: String(safeReadState(rt, 'Content') ?? safeReadState(rt, 'Text') ?? ''),
+      x: Number(safeReadState(rt, 'X') ?? 0),
+      y: Number(safeReadState(rt, 'Y') ?? 0),
+      ...(typeof rot === 'number' ? { rotation: rot } : {}),
     };
   });
 
-  const texts: LiveText[] = rawTexts.map((rt) => ({
-    text: String(safeReadState(rt, 'Content') ?? safeReadState(rt, 'Text') ?? ''),
-    x: Number(safeReadState(rt, 'X') ?? 0),
-    y: Number(safeReadState(rt, 'Y') ?? 0),
-  }));
+  const rectangles: LiveRectangle[] = rawRects.map((rr) => {
+    const sw = safeReadState(rr, 'LineWidth') ?? safeReadState(rr, 'StrokeWidth');
+    return {
+      primitiveId: extractPrimitiveId(rr),
+      x: Number(safeReadState(rr, 'TopLeftX') ?? safeReadState(rr, 'X') ?? 0),
+      y: Number(safeReadState(rr, 'TopLeftY') ?? safeReadState(rr, 'Y') ?? 0),
+      width: Number(safeReadState(rr, 'Width') ?? 0),
+      height: Number(safeReadState(rr, 'Height') ?? 0),
+      ...(typeof sw === 'number' ? { strokeWidth: sw } : {}),
+    };
+  });
 
   const snapshot: LiveSchematicSnapshot & { componentCount: number; wireCount: number } = {
     componentCount: detailedComponents.length,
     wireCount: wires.length,
     capabilities: {
-      hasNetFlags,
-      hasNetPorts,
+      hasNetFlags: hasNetFlags || compDerivedFlags.length > 0,
+      hasNetPorts: hasNetPorts || compDerivedPorts.length > 0,
       hasTexts,
-      hasSheetInfo: false,
+      hasRectangles,
+      hasSheetInfo: sheets.length > 0,
     },
     components: detailedComponents,
+    ...(sheets.length > 0 ? { sheets } : {}),
     wires,
     netFlags,
     netPorts,
     texts,
+    ...(rectangles.length > 0 ? { rectangles } : {}),
     junctions: rawJunctions.map((rj) => ({
+      primitiveId: extractPrimitiveId(rj),
       x: Number(safeReadState(rj, 'X') ?? 0),
       y: Number(safeReadState(rj, 'Y') ?? 0),
     })),
     noConnects: rawNoConnects.map((rn) => ({
+      primitiveId: extractPrimitiveId(rn),
       x: Number(safeReadState(rn, 'X') ?? 0),
       y: Number(safeReadState(rn, 'Y') ?? 0),
     })),

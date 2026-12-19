@@ -144,15 +144,24 @@ export function resolveEdaRuntime(explicitEda?: EdaRuntime): EdaRuntime {
     sch_PrimitiveComponent: schComp,
     sch_PrimitiveWire: pickObj(roots, 'sch_PrimitiveWire', 'SCH_PrimitiveWire'),
     sch_PrimitiveNetFlag: schComp?.createNetFlag
-      ? { create: (...args) => schComp.createNetFlag!(...args) }
+      ? {
+          ...(netFlagObj ?? {}),
+          create: (...args) => schComp.createNetFlag!(...args),
+          delete: netFlagObj?.delete ?? schComp.delete,
+        }
       : netFlagObj,
     sch_PrimitiveNetPort: schComp?.createNetPort
-      ? { create: (...args) => schComp.createNetPort!(...args) }
+      ? {
+          ...(netPortObj ?? {}),
+          create: (...args) => schComp.createNetPort!(...args),
+          delete: netPortObj?.delete ?? schComp.delete,
+        }
       : netPortObj,
     sch_PrimitiveText: pickObj(roots, 'sch_PrimitiveText', 'SCH_PrimitiveText'),
     sch_PrimitiveJunction: pickObj(roots, 'sch_PrimitiveJunction', 'SCH_PrimitiveJunction'),
     sch_PrimitiveNoConnect: pickObj(roots, 'sch_PrimitiveNoConnect', 'SCH_PrimitiveNoConnect'),
     sch_PrimitiveLine: pickObj(roots, 'sch_PrimitiveLine', 'SCH_PrimitiveLine'),
+    sch_PrimitiveRectangle: pickObj(roots, 'sch_PrimitiveRectangle', 'SCH_PrimitiveRectangle'),
     sch_Drc: pickObj(roots, 'sch_Drc', 'SCH_Drc'),
     pcb_Drc: pickObj(roots, 'pcb_Drc', 'PCB_Drc'),
     pcb_PrimitiveComponent: pickObj(roots, 'pcb_PrimitiveComponent', 'PCB_PrimitiveComponent'),

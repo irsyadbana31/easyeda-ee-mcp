@@ -10,6 +10,7 @@ import {
 } from './edaHelpers.js';
 import { handlePcbBatchApply } from './pcbBatchHandler.js';
 import { handleReadPcbGeometry } from './pcbGeometryHandler.js';
+import { handleSchBatchApply } from './schBatchHandler.js';
 import {
   handleApplySchematicLayout,
   handleReadSchematicSnapshot,
@@ -31,6 +32,9 @@ export async function handleBridgeRequest(
 
     case 'schematic.apply_layout':
       return handleApplySchematicLayout(eda, params);
+
+    case 'schematic.batch_apply':
+      return handleSchBatchApply(eda, params);
 
     case 'pcb.batch_apply':
       return handlePcbBatchApply(eda, params);

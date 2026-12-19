@@ -5,6 +5,7 @@ export type BridgeMethod =
   | 'status.get'
   | 'schematic.read_snapshot'
   | 'schematic.apply_layout'
+  | 'schematic.batch_apply'
   | 'pcb.batch_apply'
   | 'pcb.read_geometry'
   | 'library.search'
