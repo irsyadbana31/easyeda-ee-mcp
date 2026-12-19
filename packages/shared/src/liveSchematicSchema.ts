@@ -36,6 +36,7 @@ export const LiveComponentSchema = z.object({
 export const LiveWireSchema = z.object({
   primitiveId: z.string().optional(),
   points: z.array(z.number()),
+  segments: z.array(z.tuple([z.number(), z.number(), z.number(), z.number()])).optional(),
   net: z.string().optional(),
 });
 

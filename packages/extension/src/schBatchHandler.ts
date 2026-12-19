@@ -1,14 +1,16 @@
-import type {
-  IndexedSchBatchOp,
-  LiveSchematicSnapshot,
-  SchBatchApplyResult,
-  SchBatchDeferredOp,
-  SchBatchHookResult,
-  SchBatchOp,
-  SchBatchOpResult,
-  SchPostBatchHook,
-  SchPrimitiveKind,
-  SchReadbackDeltaCheck,
+import {
+  extractLiveWireSegments,
+  type IndexedSchBatchOp,
+  type LiveSchematicSnapshot,
+  type SchBatchApplyResult,
+  type SchBatchDeferredOp,
+  type SchBatchHookResult,
+  type SchBatchOp,
+  type SchBatchOpResult,
+  type SchPostBatchHook,
+  type SchPrimitiveKind,
+  type SchReadbackDeltaCheck,
+  type LiveWireSegment,
 } from '@easyeda-ee-mcp/shared';
 import type { EdaRuntime } from './edaTypes.js';
 import {
@@ -441,6 +443,11 @@ export async function handleSchBatchApply(
 ): Promise<SchBatchApplyResult> {
   const dryRun = params?.dryRun === true;
   const verifyReadbackDelta = params?.verifyReadbackDelta !== false;
+  const rawSettleMs = params?.settleMs;
+  const settleMs =
+    typeof rawSettleMs === 'number' && Number.isFinite(rawSettleMs) && rawSettleMs >= 0
+      ? Math.min(5000, rawSettleMs)
+      : 400;
   const neutralizeTextOnFailure = params?.neutralizeTextOnFailure === true;
   const stopOnError = params?.stopOnError !== false;
   const rollbackOnError = params?.rollbackOnError !== false;
@@ -555,7 +562,24 @@ export async function handleSchBatchApply(
     };
   }
 
+  const wireGeometrySig = (rawList: unknown[] | null): string => {
+    if (!rawList) return 'null';
+    return rawList
+      .map((rw) => {
+        const line = safeReadState(rw, 'Line') ?? safeReadState(rw, 'Points') ?? [];
+        const segs = extractLiveWireSegments(line).segments;
+        return `${extractPrimitiveId(rw) ?? ''}:${segs.map((s) => s.map(Math.round).join(',')).join(';')}`;
+      })
+      .sort()
+      .join('|');
+  };
+
+  const beforeWireList = verifyReadbackDelta ? await readAllForKind(eda, 'wire') : null;
+  const beforeWireGeoSig = verifyReadbackDelta ? wireGeometrySig(beforeWireList) : '';
   const beforeCounts = verifyReadbackDelta ? await readKindCounts(eda) : null;
+  if (beforeCounts && beforeWireList) {
+    beforeCounts.wire = beforeWireList.length;
+  }
   const expectedDelta: Record<string, number> = {
     wire: 0,
     netflag: 0,
@@ -576,6 +600,7 @@ export async function handleSchBatchApply(
   const mutatingOpLabels = new Map<number, string>();
   const createdIdsByKind: Record<string, string[]> = {};
   const deletedIdsByKind: Record<string, string[]> = {};
+  const addedLiveWireSegments: LiveWireSegment[] = [];
   let hadMoveComponent = false;
 
   const trackCreated = (kind: string, id?: string) => {
@@ -927,6 +952,7 @@ export async function handleSchBatchApply(
           expectedDelta.wire += 1;
           const createdId = extractPrimitiveId(created);
           trackCreated('wire', createdId);
+          addedLiveWireSegments.push(...extractLiveWireSegments(op.points).segments);
           mutatingOpLabels.set(item.index, `add_wire(${createdId ?? op.net ?? 'unnamed'})`);
           if (createdId && wireApi.delete) {
             rollbackStack.push({
@@ -1317,37 +1343,131 @@ export async function handleSchBatchApply(
     const lingeringDeletedIds: string[] = [];
     const warnings: string[] = [];
 
-    for (const kind of Object.keys(expectedDelta) as SchPrimitiveKind[]) {
-      const list = await readAllForKind(eda, kind);
-      afterCounts[kind] = list ? list.length : -1;
+    const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+    const pointOnSeg = (px: number, py: number, seg: LiveWireSegment): boolean => {
+      const rx = Math.round(px);
+      const ry = Math.round(py);
+      const x1 = Math.round(seg[0]);
+      const y1 = Math.round(seg[1]);
+      const x2 = Math.round(seg[2]);
+      const y2 = Math.round(seg[3]);
+      if (x1 === x2 && rx === x1 && ry >= Math.min(y1, y2) && ry <= Math.max(y1, y2)) return true;
+      if (y1 === y2 && ry === y1 && rx >= Math.min(x1, x2) && rx <= Math.max(x1, x2)) return true;
+      return (rx === x1 && ry === y1) || (rx === x2 && ry === y2);
+    };
+    const allAddedEndpointsPresent = (liveWires: unknown[]): boolean => {
+      if (addedLiveWireSegments.length === 0 || liveWires.length === 0) return false;
+      const liveSegs: LiveWireSegment[] = [];
+      for (const rw of liveWires) {
+        const line = safeReadState(rw, 'Line') ?? safeReadState(rw, 'Points') ?? [];
+        liveSegs.push(...extractLiveWireSegments(line).segments);
+      }
+      if (liveSegs.length === 0) return false;
+      return addedLiveWireSegments.every(
+        ([x1, y1, x2, y2]) =>
+          liveSegs.some((s) => pointOnSeg(x1, y1, s)) &&
+          liveSegs.some((s) => pointOnSeg(x2, y2, s)),
+      );
+    };
 
-      if (list) {
-        const liveIds = new Set(list.map(extractPrimitiveId).filter(Boolean) as string[]);
-        for (const cid of createdIdsByKind[kind] ?? []) {
-          if (!liveIds.has(cid)) missingCreatedIds.push(`${kind}:${cid}`);
-        }
-        for (const did of deletedIdsByKind[kind] ?? []) {
-          if (liveIds.has(did)) lingeringDeletedIds.push(`${kind}:${did}`);
+    for (const kind of Object.keys(expectedDelta) as SchPrimitiveKind[]) {
+      let list = await readAllForKind(eda, kind);
+
+      // Phase 12: EasyEDA Pro 4.1.128 indexes/merges sch_PrimitiveWire asynchronously.
+      // Poll briefly with backoff ONLY when wire readback doesn't immediately match expectedDelta.
+      if (
+        kind === 'wire' &&
+        settleMs > 0 &&
+        (addedLiveWireSegments.length > 0 || (deletedIdsByKind.wire?.length ?? 0) > 0)
+      ) {
+        const checkImmediateMatch = (cur: unknown[] | null): boolean => {
+          if (!cur || beforeCounts.wire < 0) return true;
+          const liveIds = new Set(cur.map(extractPrimitiveId).filter(Boolean) as string[]);
+          const hasMissing = (createdIdsByKind.wire ?? []).some((cid) => !liveIds.has(cid));
+          const hasLingering = (deletedIdsByKind.wire ?? []).some((did) => liveIds.has(did));
+          return cur.length - beforeCounts.wire === expectedDelta.wire && !hasMissing && !hasLingering;
+        };
+
+        if (!checkImmediateMatch(list)) {
+          const deadline = Date.now() + settleMs;
+          let prevSig = list ? `${list.length}:${list.map(extractPrimitiveId).join(',')}` : 'null';
+          let delay = Math.min(120, settleMs);
+          while (Date.now() < deadline) {
+            await sleep(delay);
+            list = await readAllForKind(eda, kind);
+            if (checkImmediateMatch(list)) break;
+            const curSig = list ? `${list.length}:${list.map(extractPrimitiveId).join(',')}` : 'null';
+            const mergedVerified =
+              addedLiveWireSegments.length > 0 && list !== null && allAddedEndpointsPresent(list);
+            if (curSig === prevSig && (mergedVerified || (list?.length ?? 0) > 0 || expectedDelta.wire <= 0)) {
+              break;
+            }
+            prevSig = curSig;
+            delay = Math.min(200, Math.max(50, deadline - Date.now()));
+          }
         }
       }
 
-      if (beforeCounts[kind] < 0 || afterCounts[kind] < 0) continue;
-      const actual = afterCounts[kind] - beforeCounts[kind];
-      actualDelta[kind] = actual;
-      if (actual !== expectedDelta[kind]) {
-        const isMoveStubCleanup =
-          kind === 'wire' &&
-          hadMoveComponent &&
-          actual < expectedDelta[kind] &&
-          missingCreatedIds.length === 0 &&
-          lingeringDeletedIds.length === 0;
-        if (isMoveStubCleanup) {
-          warnings.push(
-            `wire net delta=${actual} vs expected=${expectedDelta[kind]} after move_component (EasyEDA auto-cleaned ${expectedDelta[kind] - actual} zero-length stub wire(s); all created/deleted IDs verified)`,
-          );
-        } else {
-          mismatches.push({ kind, expected: expectedDelta[kind], actual });
+      afterCounts[kind] = list ? list.length : -1;
+
+      const kindMissingCreatedIds: string[] = [];
+      const kindLingeringDeletedIds: string[] = [];
+      if (list) {
+        const liveIds = new Set(list.map(extractPrimitiveId).filter(Boolean) as string[]);
+        for (const cid of createdIdsByKind[kind] ?? []) {
+          if (!liveIds.has(cid)) kindMissingCreatedIds.push(`${kind}:${cid}`);
         }
+        for (const did of deletedIdsByKind[kind] ?? []) {
+          if (liveIds.has(did)) kindLingeringDeletedIds.push(`${kind}:${did}`);
+        }
+      }
+      lingeringDeletedIds.push(...kindLingeringDeletedIds);
+
+      const hasDelta = beforeCounts[kind] >= 0 && afterCounts[kind] >= 0;
+      const actual = hasDelta ? afterCounts[kind] - beforeCounts[kind] : 0;
+      if (hasDelta) actualDelta[kind] = actual;
+
+      // Preserve move_component zero-length stub wire cleanup check before auto-merge check
+      const isMoveStubCleanup =
+        kind === 'wire' &&
+        hasDelta &&
+        actual !== expectedDelta[kind] &&
+        hadMoveComponent &&
+        actual < expectedDelta[kind] &&
+        kindMissingCreatedIds.length === 0 &&
+        kindLingeringDeletedIds.length === 0;
+
+      if (isMoveStubCleanup) {
+        warnings.push(
+          `wire net delta=${actual} vs expected=${expectedDelta[kind]} after move_component (EasyEDA auto-cleaned ${expectedDelta[kind] - actual} zero-length stub wire(s); all created/deleted IDs verified)`,
+        );
+        continue;
+      }
+
+      // Phase 12: Tolerate EasyEDA wire auto-merge ONLY when live wire geometry actually changed
+      // (rules out silent no-ops) and all added wire endpoints are verified in live geometry.
+      const wireGeometryChanged = kind === 'wire' && wireGeometrySig(list) !== beforeWireGeoSig;
+      const isWireAutoMerge =
+        kind === 'wire' &&
+        addedLiveWireSegments.length > 0 &&
+        kindLingeringDeletedIds.length === 0 &&
+        list !== null &&
+        wireGeometryChanged &&
+        allAddedEndpointsPresent(list) &&
+        ((hasDelta && actual !== expectedDelta[kind]) || kindMissingCreatedIds.length > 0);
+
+      if (isWireAutoMerge) {
+        warnings.push(
+          `wire auto-merged by EasyEDA (added ${addedLiveWireSegments.length} segment(s), net primitive delta=${actual} vs expected=${expectedDelta[kind]}; all added endpoints verified in ${list!.length} live wire(s))`,
+        );
+        continue;
+      }
+
+      missingCreatedIds.push(...kindMissingCreatedIds);
+
+      if (!hasDelta) continue;
+      if (actual !== expectedDelta[kind]) {
+        mismatches.push({ kind, expected: expectedDelta[kind], actual });
       }
     }
 

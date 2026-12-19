@@ -13,22 +13,28 @@ async function main() {
 
   const authToken = process.env.EASYEDA_EE_WS_TOKEN || undefined;
   const fallbackOnPortInUse = process.env.EASYEDA_EE_STRICT_PORT !== '1';
+  const followerOnPortInUse = process.env.EASYEDA_EE_STRICT_PORT !== '1';
 
   const bridge = new EasyEdaBridgeServer({
     host,
     port,
     authToken,
     fallbackOnPortInUse,
+    followerOnPortInUse,
   });
   const bound = await bridge.start();
   const status = bridge.getStatus();
-  if (status.portConflictPort !== undefined) {
+  if (status.bridgeRole === 'follower') {
     console.error(
-      `[easyeda-ee-mcp] Port ${status.portConflictPort} owned by primary session; running companion fallback on ws://${bound.host}:${bound.port}`,
+      `[easyeda-ee-mcp] Port ${bound.port} owned by primary session; connected as follower proxy on ws://${bound.host}:${bound.port} (extensionConnected=${status.connected})`,
+    );
+  } else if (status.portConflictPort !== undefined) {
+    console.error(
+      `[easyeda-ee-mcp] Port ${status.portConflictPort} owned by another process; running companion fallback on ws://${bound.host}:${bound.port}`,
     );
   } else {
     console.error(
-      `[easyeda-ee-mcp] WebSocket bridge listening on ws://${bound.host}:${bound.port}`,
+      `[easyeda-ee-mcp] WebSocket bridge listening as owner on ws://${bound.host}:${bound.port}`,
     );
   }
 

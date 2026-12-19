@@ -1,6 +1,7 @@
 import {
   GRID_UNIT,
   PAPER_DIMENSIONS,
+  extractLiveWireSegments,
   type AuditGrade,
   type LiveAuditMetrics,
   type LiveAuditReport,
@@ -130,15 +131,15 @@ export function auditLiveSchematic(
     });
   }
 
-  // Extract wire segments
+  // Extract wire segments (supports both explicit 4-tuple segments & legacy 1D/2D points)
   const segs: Seg[] = [];
   let diagonalOrOffGridWires = 0;
   for (const w of snapshot.wires) {
-    for (let i = 0; i + 3 < w.points.length; i += 2) {
-      const x1 = w.points[i];
-      const y1 = w.points[i + 1];
-      const x2 = w.points[i + 2];
-      const y2 = w.points[i + 3];
+    const wireSegs =
+      Array.isArray(w.segments) && w.segments.length > 0
+        ? w.segments
+        : extractLiveWireSegments(w.points).segments;
+    for (const [x1, y1, x2, y2] of wireSegs) {
       if (x1 === x2 && y1 === y2) continue;
       if ((x1 !== x2 && y1 !== y2) || !isOnGrid(x1, GRID_UNIT) || !isOnGrid(y1, GRID_UNIT) || !isOnGrid(x2, GRID_UNIT) || !isOnGrid(y2, GRID_UNIT)) {
         diagonalOrOffGridWires++;

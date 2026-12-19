@@ -1,4 +1,4 @@
-import type { PlacedPin } from '@easyeda-ee-mcp/shared';
+import { extractLiveWireSegments, type PlacedPin, type LiveWireSegment } from '@easyeda-ee-mcp/shared';
 import type { EdaPinInfo, EdaRuntime } from './edaTypes.js';
 
 export function mapDocumentType(code?: number): 'schematic' | 'pcb' | 'none' {
@@ -70,6 +70,21 @@ export function canonicalHashHex(input: string): string {
   return `${hex(h1)}${hex(h2)}${hex(h3)}${hex(h4)}`;
 }
 
+function pointOnOrthoSeg(px: number, py: number, seg: LiveWireSegment): boolean {
+  const x1 = Math.round(seg[0]);
+  const y1 = Math.round(seg[1]);
+  const x2 = Math.round(seg[2]);
+  const y2 = Math.round(seg[3]);
+  if (x1 === x2 && px === x1 && py >= Math.min(y1, y2) && py <= Math.max(y1, y2)) return true;
+  if (y1 === y2 && py === y1 && px >= Math.min(x1, x2) && px <= Math.max(x1, x2)) return true;
+  return (px === x1 && py === y1) || (px === x2 && py === y2);
+}
+
+/**
+ * Canonical electrical connectivity fingerprint equivalent to a PADS `*NET*` graph.
+ * Invariant under wire primitive splitting/merging, 2D vs 1D wire encoding, and
+ * redundant per-wire net labels (e.g. net on 1 wire vs all wires of a local net).
+ */
 export function computeConnectivityFingerprint(snap: {
   components: Array<{
     ref: string;
@@ -78,29 +93,135 @@ export function computeConnectivityFingerprint(snap: {
     rotation?: number;
     pins: Array<{ number: string; x: number; y: number }>;
   }>;
-  wires: Array<{ points: number[]; net?: string }>;
+  wires: Array<{ points: number[]; segments?: LiveWireSegment[]; net?: string }>;
   netFlags: Array<{ kind: string; net: string; x: number; y: number }>;
   netPorts: Array<{ net: string; x: number; y: number }>;
 }): string {
-  const comps = snap.components
-    .map((c) => {
-      const pins = c.pins
-        .map((p) => `${p.number}@${Math.round(p.x)},${Math.round(p.y)}`)
-        .sort()
-        .join('|');
-      return `C:${c.ref}@${Math.round(c.x)},${Math.round(c.y)}r${c.rotation ?? 0}[${pins}]`;
-    })
-    .sort();
-  const wires = snap.wires
-    .map((w) => `W:${w.net ?? ''}@${w.points.map((n) => Math.round(n)).join(',')}`)
-    .sort();
-  const flags = snap.netFlags
-    .map((f) => `F:${f.kind}:${f.net}@${Math.round(f.x)},${Math.round(f.y)}`)
-    .sort();
-  const ports = snap.netPorts
-    .map((p) => `P:${p.net}@${Math.round(p.x)},${Math.round(p.y)}`)
-    .sort();
-  return canonicalHashHex([...comps, ...wires, ...flags, ...ports].join('\n'));
+  const parent = new Map<string, string>();
+  const ensure = (k: string): string => {
+    if (!parent.has(k)) parent.set(k, k);
+    return k;
+  };
+  const find = (k: string): string => {
+    let cur = ensure(k);
+    while (parent.get(cur) !== cur) {
+      const next = parent.get(cur)!;
+      parent.set(cur, parent.get(next)!);
+      cur = next;
+    }
+    return cur;
+  };
+  const union = (a: string, b: string): void => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) parent.set(ra, rb);
+  };
+
+  const ptKey = (x: number, y: number) => `${Math.round(x)},${Math.round(y)}`;
+  const allPoints = new Map<string, [number, number]>();
+  const registerPt = (x: number, y: number): string => {
+    const rx = Math.round(x);
+    const ry = Math.round(y);
+    const k = `${rx},${ry}`;
+    if (!allPoints.has(k)) allPoints.set(k, [rx, ry]);
+    ensure(k);
+    return k;
+  };
+
+  const pointNets = new Map<string, Set<string>>();
+  const addNet = (k: string, net?: string) => {
+    const trimmed = typeof net === 'string' ? net.trim() : '';
+    if (!trimmed) return;
+    if (!pointNets.has(k)) pointNets.set(k, new Set());
+    pointNets.get(k)!.add(trimmed);
+  };
+
+  // 1. Register all component pins, flags, and ports
+  for (const c of snap.components) {
+    for (const p of c.pins) {
+      registerPt(p.x, p.y);
+    }
+  }
+  for (const f of snap.netFlags) {
+    const k = registerPt(f.x, f.y);
+    addNet(k, f.net);
+  }
+  for (const p of snap.netPorts) {
+    const k = registerPt(p.x, p.y);
+    addNet(k, p.net);
+  }
+
+  // 2. Register wire segments and union endpoints
+  const wireSegs: Array<{ seg: LiveWireSegment; net?: string }> = [];
+  for (const w of snap.wires) {
+    const segs =
+      Array.isArray(w.segments) && w.segments.length > 0
+        ? w.segments
+        : extractLiveWireSegments(w.points).segments;
+    for (const seg of segs) {
+      const k1 = registerPt(seg[0], seg[1]);
+      const k2 = registerPt(seg[2], seg[3]);
+      union(k1, k2);
+      if (w.net) {
+        addNet(k1, w.net);
+        addNet(k2, w.net);
+      }
+      wireSegs.push({ seg, net: w.net });
+    }
+  }
+
+  // 3. Union T-junctions / mid-segment taps (any pin/flag/port/endpoint lying on an orthogonal wire)
+  for (const { seg } of wireSegs) {
+    const anchor = ptKey(seg[0], seg[1]);
+    for (const [k, [px, py]] of allPoints) {
+      if (pointOnOrthoSeg(px, py, seg)) {
+        union(anchor, k);
+      }
+    }
+  }
+
+  // 4. Union globally across identical non-empty net names (power/GND flags, net ports, named wires)
+  const netFirstPt = new Map<string, string>();
+  for (const [k, nets] of pointNets) {
+    for (const n of nets) {
+      const prev = netFirstPt.get(n);
+      if (prev) {
+        union(prev, k);
+      } else {
+        netFirstPt.set(n, k);
+      }
+    }
+  }
+
+  // 5. Collect canonical {netLabel -> sorted(ref.pin)} clusters
+  const clusterPins = new Map<string, Set<string>>();
+  const clusterNets = new Map<string, Set<string>>();
+
+  for (const [k, nets] of pointNets) {
+    const r = find(k);
+    if (!clusterNets.has(r)) clusterNets.set(r, new Set());
+    for (const n of nets) clusterNets.get(r)!.add(n);
+  }
+
+  for (const c of snap.components) {
+    for (const p of c.pins) {
+      const r = find(ptKey(p.x, p.y));
+      if (!clusterPins.has(r)) clusterPins.set(r, new Set());
+      clusterPins.get(r)!.add(`${c.ref}.${p.number}`);
+    }
+  }
+
+  const canonicalEntries: string[] = [];
+  for (const [r, pinSet] of clusterPins) {
+    if (pinSet.size === 0) continue;
+    const sortedPins = Array.from(pinSet).sort();
+    const sortedNets = Array.from(clusterNets.get(r) ?? []).sort();
+    const netLabel = sortedNets.length > 0 ? sortedNets.join('|') : '';
+    canonicalEntries.push(`N:${netLabel}=${sortedPins.join(',')}`);
+  }
+  canonicalEntries.sort();
+
+  return canonicalHashHex(canonicalEntries.join('\n'));
 }
 
 export function normalizePin(

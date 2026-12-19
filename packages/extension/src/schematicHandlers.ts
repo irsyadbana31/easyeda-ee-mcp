@@ -1,5 +1,6 @@
 import {
   GRID_UNIT,
+  extractLiveWireSegments,
   snapToGrid,
   type LayoutResult,
   type LiveNetFlag,
@@ -180,9 +181,11 @@ export async function handleReadSchematicSnapshot(
   const wires: LiveWire[] = rawWires.map((rw) => {
     const line = safeReadState(rw, 'Line') ?? safeReadState(rw, 'Points') ?? [];
     const net = safeReadState(rw, 'Net');
+    const extracted = extractLiveWireSegments(line);
     return {
       primitiveId: extractPrimitiveId(rw),
-      points: Array.isArray(line) ? (line.filter((n) => typeof n === 'number') as number[]) : [],
+      points: extracted.points,
+      ...(extracted.segments.length > 0 ? { segments: extracted.segments } : {}),
       net: typeof net === 'string' ? net : undefined,
     };
   });
