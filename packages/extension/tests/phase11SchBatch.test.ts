@@ -19,6 +19,8 @@ interface MockSchState {
 function createMockSchEda(opts?: {
   hasSaveApi?: boolean;
   blockTextDelete?: boolean;
+  silentWireNoOp?: boolean;
+  projectUuid?: string;
   ercViolations?: number;
 }) {
   const state: MockSchState = {
@@ -97,6 +99,12 @@ function createMockSchEda(opts?: {
   };
 
   const eda: EdaRuntime = {
+    dmt_Project: {
+      getCurrentProjectInfo: async () => ({
+        uuid: opts?.projectUuid ?? 'proj-dummy-001',
+        name: 'DummyProject',
+      }),
+    },
     dmt_SelectControl: {
       getCurrentDocumentInfo: async () => ({ documentType: 1, uuid: 'sch-doc-1' }),
     },
@@ -122,7 +130,9 @@ function createMockSchEda(opts?: {
       getAll: async () => state.wires,
       create: async (line, net) => {
         const w = { primitiveId: genId('w'), line: [...line], net };
-        state.wires.push(w);
+        if (!opts?.silentWireNoOp) {
+          state.wires.push(w);
+        }
         return w;
       },
       delete: async (ids) => removeByIds(state.wires, ids),
@@ -159,6 +169,12 @@ function createMockSchEda(opts?: {
       create: async (x, y, content, rotation) => {
         const t = { primitiveId: genId('txt'), x, y, content, rotation };
         state.texts.push(t);
+        return t;
+      },
+      modify: async (id, prop) => {
+        const t = state.texts.find((item) => item.primitiveId === id);
+        if (!t) return false;
+        Object.assign(t, prop);
         return t;
       },
       delete: async (ids) => {
@@ -379,5 +395,127 @@ describe('Phase 11: Atomic Schematic Batch Engine & Typed Live Snapshot', () => 
     expect(badDiff.matched).toBe(false);
     expect(badDiff.mergedNetShorts).toHaveLength(1);
     expect(badDiff.mergedNetShorts[0].baselineNets).toEqual(['BPF_OUT', 'GND']);
+  });
+
+  it('validates ops in dryRun=true with zero mutations and catches missing IDs', async () => {
+    const { eda, state } = createMockSchEda();
+    const validDry = (await handleBridgeRequest(eda, 'schematic.batch_apply', {
+      dryRun: true,
+      ops: [
+        { index: 0, op: { op: 'move_component', ref: 'R1', x: 500, y: 500, rotation: 90 } },
+        { index: 1, op: { op: 'delete_primitives', kind: 'wire', ids: ['w_old1'] } },
+      ],
+    })) as SchBatchApplyResult;
+
+    expect(validDry.ok).toBe(true);
+    expect(validDry.applied).toBe(false);
+    expect(validDry.dryRun).toBe(true);
+    expect(state.wires).toHaveLength(1);
+    expect(state.components.find((c) => c.primitiveId === 'c_r1')!.x).toBe(400);
+
+    const invalidDry = (await handleBridgeRequest(eda, 'schematic.batch_apply', {
+      dryRun: true,
+      ops: [{ index: 0, op: { op: 'delete_primitives', kind: 'wire', ids: ['w_nonexistent'] } }],
+    })) as SchBatchApplyResult;
+
+    expect(invalidDry.ok).toBe(false);
+    expect(invalidDry.failedAtIndex).toBe(0);
+  });
+
+  it('catches silent native no-ops via built-in readback delta verification (Run-1 regression)', async () => {
+    const { eda } = createMockSchEda({ silentWireNoOp: true });
+    const res = (await handleBridgeRequest(eda, 'schematic.batch_apply', {
+      ops: [{ index: 0, op: { op: 'add_wire', points: [100, 100, 200, 100], net: 'GHOST' } }],
+    })) as SchBatchApplyResult;
+
+    expect(res.ok).toBe(false);
+    expect(res.readbackDelta?.ok).toBe(false);
+    expect(res.readbackDelta?.mismatches).toEqual([{ kind: 'wire', expected: 1, actual: 0 }]);
+  });
+
+  it('neutralizes stuck text primitives honestly when neutralizeTextOnFailure=true', async () => {
+    const { eda, state } = createMockSchEda({ blockTextDelete: true });
+    const res = (await handleBridgeRequest(eda, 'schematic.batch_apply', {
+      neutralizeTextOnFailure: true,
+      ops: [{ index: 0, op: { op: 'delete_primitives', kind: 'text', ids: ['txt_zone1'] } }],
+    })) as SchBatchApplyResult;
+
+    expect(res.ok).toBe(true);
+    expect(res.textNeutralized).toEqual(['txt_zone1']);
+    expect(res.results[0].status).toBe('neutralized');
+    expect(state.texts[0].content).toBe('');
+    expect(state.texts[0].x).toBe(-5000);
+    expect(state.texts[0].y).toBe(-5000);
+  });
+
+  it('supports modify_text with LIFO rollback and reports rollbackIdMap on recreated primitives', async () => {
+    const { eda, state } = createMockSchEda();
+    const res = (await handleBridgeRequest(eda, 'schematic.batch_apply', {
+      ops: [
+        { index: 0, op: { op: 'delete_primitives', kind: 'wire', ids: ['w_old1'] } },
+        { index: 1, op: { op: 'modify_text', id: 'txt_zone1', text: 'RENAMED', x: 99, y: 88 } },
+        { index: 2, op: { op: 'add_wire', points: [0, 0, 50, 50], net: 'DIAG_FAIL' } },
+      ],
+    })) as SchBatchApplyResult;
+
+    expect(res.ok).toBe(false);
+    expect(res.rolledBackCount).toBe(2);
+    expect(res.rollbackIdMap?.w_old1).toBeTruthy();
+    expect(state.texts[0].content).toBe('ZONE A1');
+    expect(state.texts[0].x).toBe(60);
+    expect(state.wires).toHaveLength(1);
+  });
+
+  it('enforces expectedProjectUuid guard and returns stable connectivityFingerprint', async () => {
+    const { eda } = createMockSchEda({ projectUuid: 'proj-board-b' });
+    await expect(
+      handleBridgeRequest(eda, 'schematic.read_snapshot', {
+        expectedProjectUuid: 'proj-board-a',
+      }),
+    ).rejects.toThrow(/PROJECT_IDENTITY_MISMATCH/);
+
+    const snap1 = (await handleBridgeRequest(eda, 'schematic.read_snapshot', {
+      expectedProjectUuid: 'proj-board-b',
+    })) as { projectUuid: string; connectivityFingerprint: string; counts: Record<string, number> };
+    const snap2 = (await handleBridgeRequest(eda, 'schematic.read_snapshot', {
+      expectedProjectUuid: 'proj-board-b',
+    })) as { connectivityFingerprint: string };
+
+    expect(snap1.projectUuid).toBe('proj-board-b');
+    expect(snap1.connectivityFingerprint).toBe(snap2.connectivityFingerprint);
+    expect(snap1.counts.components).toBe(2);
+    expect(snap1.counts.wires).toBe(1);
+  });
+
+  it('reverts destructive live edits back to baseline snapshot with matching connectivityFingerprint', async () => {
+    const { eda, state } = createMockSchEda();
+    const baseline = (await handleBridgeRequest(eda, 'schematic.read_snapshot')) as Record<
+      string,
+      unknown
+    >;
+
+    // Apply destructive edits: delete original wire, add bogus wire, move & rotate R1
+    const editRes = (await handleBridgeRequest(eda, 'schematic.batch_apply', {
+      ops: [
+        { index: 0, op: { op: 'delete_primitives', kind: 'wire', ids: ['w_old1'] } },
+        { index: 1, op: { op: 'add_wire', points: [300, 300, 500, 300], net: 'BOGUS' } },
+        { index: 2, op: { op: 'move_component', ref: 'R1', x: 777, y: 888, rotation: 270 } },
+      ],
+    })) as SchBatchApplyResult;
+    expect(editRes.ok).toBe(true);
+
+    // Revert using snapshot
+    const revertRes = (await handleBridgeRequest(eda, 'schematic.batch_apply', {
+      revertToSnapshot: baseline,
+    })) as SchBatchApplyResult;
+
+    expect(revertRes.ok).toBe(true);
+    expect(revertRes.revertSummary?.fingerprintMatched).toBe(true);
+    expect(state.wires).toHaveLength(1);
+    expect(state.wires[0].net).toBe('OLD_NET');
+    const r1 = state.components.find((c) => c.primitiveId === 'c_r1')!;
+    expect(r1.x).toBe(400);
+    expect(r1.y).toBe(300);
+    expect(r1.rotation).toBe(0);
   });
 });

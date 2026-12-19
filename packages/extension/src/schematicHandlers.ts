@@ -22,6 +22,7 @@ import {
 import { runLayoutLint } from '@easyeda-ee-mcp/ee-verifier';
 import type { EdaRuntime } from './edaTypes.js';
 import {
+  computeConnectivityFingerprint,
   ensureActiveSchematicPage,
   extractPrimitiveId,
   inferPinSide,
@@ -31,30 +32,65 @@ import {
   splitWireAtJunctions,
 } from './edaHelpers.js';
 
-export async function handleReadSchematicSnapshot(eda: EdaRuntime) {
+export async function handleReadSchematicSnapshot(
+  eda: EdaRuntime,
+  params?: Record<string, unknown>,
+) {
   await ensureActiveSchematicPage(eda);
-  const rawComps = eda.sch_PrimitiveComponent?.getAll
-    ? await eda.sch_PrimitiveComponent.getAll()
-    : [];
-  const rawWires = eda.sch_PrimitiveWire?.getAll
-    ? await eda.sch_PrimitiveWire.getAll()
-    : [];
+
+  const projectInfo = eda.dmt_Project?.getCurrentProjectInfo
+    ? await eda.dmt_Project.getCurrentProjectInfo().catch(() => null)
+    : null;
+  const docInfo = eda.dmt_SelectControl?.getCurrentDocumentInfo
+    ? await eda.dmt_SelectControl.getCurrentDocumentInfo().catch(() => null)
+    : null;
+
+  const projectUuid = projectInfo?.uuid;
+  const projectName = projectInfo?.name ?? docInfo?.projectName;
+  const documentUuid = docInfo?.uuid;
+
+  const expectedProjectUuid =
+    typeof params?.expectedProjectUuid === 'string' && params.expectedProjectUuid.length > 0
+      ? params.expectedProjectUuid
+      : undefined;
+  if (expectedProjectUuid && projectUuid !== expectedProjectUuid) {
+    throw new Error(
+      `PROJECT_IDENTITY_MISMATCH: expected projectUuid="${expectedProjectUuid}", active projectUuid="${projectUuid ?? 'unknown'}"`,
+    );
+  }
+
+  const missingKinds: string[] = [];
+  const safeGetAll = async (
+    kind: string,
+    api: { getAll?(): Promise<unknown[]> } | undefined,
+  ): Promise<unknown[]> => {
+    if (typeof api?.getAll !== 'function') {
+      missingKinds.push(kind);
+      return [];
+    }
+    try {
+      const res = await api.getAll();
+      return Array.isArray(res) ? res : [];
+    } catch {
+      missingKinds.push(kind);
+      return [];
+    }
+  };
+
+  const rawComps = await safeGetAll('components', eda.sch_PrimitiveComponent);
+  const rawWires = await safeGetAll('wires', eda.sch_PrimitiveWire);
 
   const hasNetFlags = typeof eda.sch_PrimitiveNetFlag?.getAll === 'function';
   const hasNetPorts = typeof eda.sch_PrimitiveNetPort?.getAll === 'function';
   const hasTexts = typeof eda.sch_PrimitiveText?.getAll === 'function';
   const hasRectangles = typeof eda.sch_PrimitiveRectangle?.getAll === 'function';
 
-  const rawFlags = hasNetFlags ? await eda.sch_PrimitiveNetFlag!.getAll!() : [];
-  const rawPorts = hasNetPorts ? await eda.sch_PrimitiveNetPort!.getAll!() : [];
-  const rawTexts = hasTexts ? await eda.sch_PrimitiveText!.getAll!() : [];
-  const rawRects = hasRectangles ? await eda.sch_PrimitiveRectangle!.getAll!() : [];
-  const rawJunctions = eda.sch_PrimitiveJunction?.getAll
-    ? await eda.sch_PrimitiveJunction.getAll()
-    : [];
-  const rawNoConnects = eda.sch_PrimitiveNoConnect?.getAll
-    ? await eda.sch_PrimitiveNoConnect.getAll()
-    : [];
+  const rawFlags = await safeGetAll('netFlags', eda.sch_PrimitiveNetFlag);
+  const rawPorts = await safeGetAll('netPorts', eda.sch_PrimitiveNetPort);
+  const rawTexts = await safeGetAll('texts', eda.sch_PrimitiveText);
+  const rawRects = await safeGetAll('rectangles', eda.sch_PrimitiveRectangle);
+  const rawJunctions = await safeGetAll('junctions', eda.sch_PrimitiveJunction);
+  const rawNoConnects = await safeGetAll('noConnects', eda.sch_PrimitiveNoConnect);
 
   const detailedComponents = [];
   const sheets: LiveSheetFrame[] = [];
@@ -223,7 +259,41 @@ export async function handleReadSchematicSnapshot(eda: EdaRuntime) {
     };
   });
 
+  const junctions = rawJunctions.map((rj) => ({
+    primitiveId: extractPrimitiveId(rj),
+    x: Number(safeReadState(rj, 'X') ?? 0),
+    y: Number(safeReadState(rj, 'Y') ?? 0),
+  }));
+  const noConnects = rawNoConnects.map((rn) => ({
+    primitiveId: extractPrimitiveId(rn),
+    x: Number(safeReadState(rn, 'X') ?? 0),
+    y: Number(safeReadState(rn, 'Y') ?? 0),
+  }));
+
+  const connectivityFingerprint = computeConnectivityFingerprint({
+    components: detailedComponents,
+    wires,
+    netFlags,
+    netPorts,
+  });
+
   const snapshot: LiveSchematicSnapshot & { componentCount: number; wireCount: number } = {
+    ...(projectUuid ? { projectUuid } : {}),
+    ...(projectName ? { projectName } : {}),
+    ...(documentUuid ? { documentUuid } : {}),
+    connectivityFingerprint,
+    counts: {
+      components: detailedComponents.length,
+      sheets: sheets.length,
+      wires: wires.length,
+      netFlags: netFlags.length,
+      netPorts: netPorts.length,
+      texts: texts.length,
+      rectangles: rectangles.length,
+      junctions: junctions.length,
+      noConnects: noConnects.length,
+    },
+    ...(missingKinds.length > 0 ? { missingKinds } : {}),
     componentCount: detailedComponents.length,
     wireCount: wires.length,
     capabilities: {
@@ -240,16 +310,8 @@ export async function handleReadSchematicSnapshot(eda: EdaRuntime) {
     netPorts,
     texts,
     ...(rectangles.length > 0 ? { rectangles } : {}),
-    junctions: rawJunctions.map((rj) => ({
-      primitiveId: extractPrimitiveId(rj),
-      x: Number(safeReadState(rj, 'X') ?? 0),
-      y: Number(safeReadState(rj, 'Y') ?? 0),
-    })),
-    noConnects: rawNoConnects.map((rn) => ({
-      primitiveId: extractPrimitiveId(rn),
-      x: Number(safeReadState(rn, 'X') ?? 0),
-      y: Number(safeReadState(rn, 'Y') ?? 0),
-    })),
+    junctions,
+    noConnects,
   };
 
   return snapshot;

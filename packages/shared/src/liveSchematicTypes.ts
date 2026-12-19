@@ -86,6 +86,12 @@ export interface LiveSchematicCapabilities {
 }
 
 export interface LiveSchematicSnapshot {
+  projectUuid?: string;
+  projectName?: string;
+  documentUuid?: string;
+  connectivityFingerprint?: string;
+  counts?: Record<string, number>;
+  missingKinds?: string[];
   sheet?: {
     paper?: 'A4' | 'A3' | 'A2';
     width: number;

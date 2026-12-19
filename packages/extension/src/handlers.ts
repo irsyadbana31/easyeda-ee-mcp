@@ -28,7 +28,7 @@ export async function handleBridgeRequest(
       return getEditorStatus(eda);
 
     case 'schematic.read_snapshot':
-      return handleReadSchematicSnapshot(eda);
+      return handleReadSchematicSnapshot(eda, params);
 
     case 'schematic.apply_layout':
       return handleApplySchematicLayout(eda, params);

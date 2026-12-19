@@ -70,6 +70,14 @@ export type SchBatchOp =
       fontSize?: number;
     }
   | {
+      op: 'modify_text';
+      id: string;
+      text?: string;
+      x?: number;
+      y?: number;
+      rotation?: number;
+    }
+  | {
       op: 'add_junction';
       x: number;
       y: number;
@@ -96,7 +104,14 @@ export interface IndexedSchBatchOp {
 export interface SchBatchOpResult {
   index: number;
   op: SchBatchOp['op'];
-  status: 'ok' | 'skipped_committed' | 'deferred_to_hook' | 'failed' | 'rolled_back';
+  status:
+    | 'ok'
+    | 'neutralized'
+    | 'dry_run_ok'
+    | 'skipped_committed'
+    | 'deferred_to_hook'
+    | 'failed'
+    | 'rolled_back';
   primitiveId?: string;
   detail?: string;
   data?: unknown;
@@ -120,9 +135,19 @@ export interface SchBatchDeferredOp {
   op: 'save';
 }
 
+export interface SchReadbackDeltaCheck {
+  ok: boolean;
+  before: Record<string, number>;
+  after: Record<string, number>;
+  expectedDelta: Record<string, number>;
+  actualDelta: Record<string, number>;
+  mismatches: Array<{ kind: string; expected: number; actual: number }>;
+}
+
 export interface SchBatchApplyResult {
   ok: boolean;
   applied: boolean;
+  dryRun?: boolean;
   totalOps: number;
   executedCount: number;
   okCount: number;
@@ -132,6 +157,16 @@ export interface SchBatchApplyResult {
   failedOp?: string;
   rolledBackCount: number;
   rollbackErrors: string[];
+  rollbackIdMap?: Record<string, string>;
+  rollbackIncomplete?: string[];
+  textNeutralized?: string[];
+  readbackDelta?: SchReadbackDeltaCheck;
+  revertSummary?: {
+    baselineFingerprint?: string;
+    afterFingerprint?: string;
+    fingerprintMatched: boolean;
+    generatedOps: number;
+  };
   totalDurationMs: number;
   deferredOps?: SchBatchDeferredOp[];
   hookResults?: SchBatchHookResult[];

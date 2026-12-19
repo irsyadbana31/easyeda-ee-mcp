@@ -51,6 +51,58 @@ export function extractPrimitiveId(obj: unknown): string | undefined {
   return typeof direct === 'string' && direct.length > 0 ? direct : undefined;
 }
 
+/**
+ * Pure-TS deterministic 128-bit hex hash (zero node:crypto dependency, safe inside EasyEDA .eext sandbox).
+ */
+export function canonicalHashHex(input: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  let h3 = 0x243f6a88;
+  let h4 = 0xb7e15162;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ ((ch + i) & 0xff), 0x85ebca6b) >>> 0;
+    h3 = Math.imul(h3 ^ (ch ^ (h1 >>> 16)), 0xc2b2ae35) >>> 0;
+    h4 = Math.imul(h4 ^ (ch ^ (h2 >>> 16)), 0x27d4eb2f) >>> 0;
+  }
+  const hex = (n: number) => n.toString(16).padStart(8, '0');
+  return `${hex(h1)}${hex(h2)}${hex(h3)}${hex(h4)}`;
+}
+
+export function computeConnectivityFingerprint(snap: {
+  components: Array<{
+    ref: string;
+    x: number;
+    y: number;
+    rotation?: number;
+    pins: Array<{ number: string; x: number; y: number }>;
+  }>;
+  wires: Array<{ points: number[]; net?: string }>;
+  netFlags: Array<{ kind: string; net: string; x: number; y: number }>;
+  netPorts: Array<{ net: string; x: number; y: number }>;
+}): string {
+  const comps = snap.components
+    .map((c) => {
+      const pins = c.pins
+        .map((p) => `${p.number}@${Math.round(p.x)},${Math.round(p.y)}`)
+        .sort()
+        .join('|');
+      return `C:${c.ref}@${Math.round(c.x)},${Math.round(c.y)}r${c.rotation ?? 0}[${pins}]`;
+    })
+    .sort();
+  const wires = snap.wires
+    .map((w) => `W:${w.net ?? ''}@${w.points.map((n) => Math.round(n)).join(',')}`)
+    .sort();
+  const flags = snap.netFlags
+    .map((f) => `F:${f.kind}:${f.net}@${Math.round(f.x)},${Math.round(f.y)}`)
+    .sort();
+  const ports = snap.netPorts
+    .map((p) => `P:${p.net}@${Math.round(p.x)},${Math.round(p.y)}`)
+    .sort();
+  return canonicalHashHex([...comps, ...wires, ...flags, ...ports].join('\n'));
+}
+
 export function normalizePin(
   raw: unknown,
 ): EdaPinInfo & { rotation?: number; isNative: boolean } {

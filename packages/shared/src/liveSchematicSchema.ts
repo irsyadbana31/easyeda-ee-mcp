@@ -85,6 +85,12 @@ export const LiveSheetFrameSchema = z.object({
 });
 
 export const LiveSchematicSnapshotSchema = z.object({
+  projectUuid: z.string().optional(),
+  projectName: z.string().optional(),
+  documentUuid: z.string().optional(),
+  connectivityFingerprint: z.string().optional(),
+  counts: z.record(z.number()).optional(),
+  missingKinds: z.array(z.string()).optional(),
   sheet: z
     .object({
       paper: z.enum(['A4', 'A3', 'A2']).optional(),

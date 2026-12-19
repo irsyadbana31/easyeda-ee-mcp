@@ -183,12 +183,18 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
     'ee_read_live_schematic',
     {
       description:
-        'Read a structured snapshot of the currently open schematic in EasyEDA Pro (components, pins, nets, active document).',
-      inputSchema: {},
+        'Read a typed snapshot of the currently open schematic in EasyEDA Pro (parts, sheets, wires, netFlags, netPorts, rectangles, texts, counts, missingKinds, and canonical connectivityFingerprint). Pass expectedProjectUuid to fail closed if another project is active.',
+      inputSchema: {
+        expectedProjectUuid: z.string().min(1).optional(),
+      },
     },
-    async () => {
+    async ({ expectedProjectUuid }) => {
       try {
-        const result = await bridge.request('schematic.read_snapshot', undefined, 30_000);
+        const result = await bridge.request(
+          'schematic.read_snapshot',
+          expectedProjectUuid ? { expectedProjectUuid } : undefined,
+          30_000,
+        );
         return jsonResult(result);
       } catch (err) {
         return formatErrorResult(err);
@@ -503,10 +509,14 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
     'ee_batch_sch_ops',
     {
       description:
-        'Execute up to 1000 schematic operations (delete_primitives, move_component with rotation/mirror, add_wire without false-positive crossing blocks, add_netflag, add_netport, add_rectangle, add_text, add_junction, add_noconnect, erc, plus post-batch hooks erc/audit/save) in a single transactional batch inside EasyEDA Pro with LIFO rollback and optional JSONL IdempotencyJournal resume.',
+        'Execute up to 1000 schematic operations (delete_primitives, move_component with rotation/mirror, add_wire without false-positive crossing blocks, add_netflag, add_netport, add_rectangle, add_text, modify_text, add_junction, add_noconnect, erc, plus dryRun, readback delta verification, text neutralization fallback, revertToSnapshot, and post-batch hooks erc/audit/save) in a single transactional batch inside EasyEDA Pro with LIFO rollback and optional JSONL IdempotencyJournal resume.',
       inputSchema: {
-        ops: z.array(SchBatchOpSchema).min(1).max(1000),
+        ops: z.array(SchBatchOpSchema).min(1).max(1000).optional(),
+        revertToSnapshot: LiveSchematicSnapshotSchema.optional(),
         confirmWrite: z.boolean(),
+        dryRun: z.boolean().optional(),
+        verifyReadbackDelta: z.boolean().optional(),
+        neutralizeTextOnFailure: z.boolean().optional(),
         stopOnError: z.boolean().optional(),
         rollbackOnError: z.boolean().optional(),
         onSuccess: z.array(SchPostBatchHookSchema).optional(),
@@ -517,7 +527,11 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
     },
     async ({
       ops,
+      revertToSnapshot,
       confirmWrite,
+      dryRun,
+      verifyReadbackDelta,
+      neutralizeTextOnFailure,
       stopOnError,
       rollbackOnError,
       onSuccess,
@@ -526,19 +540,32 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
       batchId,
     }) => {
       try {
-        if (!confirmWrite) {
+        if (!dryRun && !confirmWrite) {
           return jsonResult(
             {
               ok: false,
               applied: false,
               reason: 'CONFIRM_WRITE_REQUIRED',
-              message: 'Set confirmWrite=true to execute ee_batch_sch_ops.',
+              message: 'Set confirmWrite=true to execute ee_batch_sch_ops (or dryRun=true to validate without writing).',
             },
             true,
           );
         }
 
-        const useJournal = Boolean(journalPath && sheetUuid);
+        if (!revertToSnapshot && (!ops || ops.length === 0)) {
+          return jsonResult(
+            {
+              ok: false,
+              applied: false,
+              reason: 'OPS_OR_REVERT_REQUIRED',
+              message: 'Provide either ops[] or revertToSnapshot.',
+            },
+            true,
+          );
+        }
+
+        const safeOps = ops ?? [];
+        const useJournal = Boolean(!dryRun && !revertToSnapshot && journalPath && sheetUuid);
         const journal = useJournal ? new IdempotencyJournal(journalPath!) : null;
         const prefix = batchId ?? 'sch-batch';
 
@@ -546,8 +573,8 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
         const pendingOps: IndexedSchBatchOp[] = [];
         const opHashByIndex = new Map<number, string>();
 
-        for (let i = 0; i < ops.length; i++) {
-          const op = ops[i];
+        for (let i = 0; i < safeOps.length; i++) {
+          const op = safeOps[i];
           if (journal && sheetUuid) {
             const opHash = computeStepHash(sheetUuid, `${prefix}:${i}`, op as Record<string, unknown>);
             opHashByIndex.set(i, opHash);
@@ -565,11 +592,11 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
           pendingOps.push({ index: i, op });
         }
 
-        if (pendingOps.length === 0) {
+        if (!revertToSnapshot && pendingOps.length === 0) {
           const allSkipped: SchBatchApplyResult = {
             ok: true,
             applied: true,
-            totalOps: ops.length,
+            totalOps: safeOps.length,
             executedCount: 0,
             okCount: 0,
             skippedCount: skippedResults.length,
@@ -585,7 +612,11 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
         const remote = (await bridge.request(
           'schematic.batch_apply',
           {
-            ops: pendingOps,
+            ...(pendingOps.length > 0 ? { ops: pendingOps } : {}),
+            ...(revertToSnapshot ? { revertToSnapshot } : {}),
+            ...(dryRun ? { dryRun: true } : {}),
+            ...(verifyReadbackDelta !== undefined ? { verifyReadbackDelta } : {}),
+            ...(neutralizeTextOnFailure ? { neutralizeTextOnFailure: true } : {}),
             stopOnError: stopOnError ?? true,
             rollbackOnError: rollbackOnError ?? true,
             ...(onSuccess && onSuccess.length > 0 ? { onSuccess } : {}),
@@ -636,7 +667,7 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
         );
         const finalReport: SchBatchApplyResult = {
           ...remote,
-          totalOps: ops.length,
+          totalOps: revertToSnapshot ? remote.totalOps : safeOps.length,
           skippedCount: skippedResults.length,
           results: mergedResults,
         };

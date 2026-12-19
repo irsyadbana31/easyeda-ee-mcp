@@ -137,6 +137,7 @@ export interface EdaRuntime {
       content: string,
       rotation?: number,
     ): Promise<unknown>;
+    modify?(id: string, prop: Record<string, unknown>): Promise<unknown>;
     delete?(ids: string | string[]): Promise<unknown>;
   };
   sch_PrimitiveJunction?: {

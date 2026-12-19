@@ -78,6 +78,14 @@ export const SchBatchOpSchema = z.discriminatedUnion('op', [
     fontSize: z.number().positive().optional(),
   }),
   z.object({
+    op: z.literal('modify_text'),
+    id: z.string().min(1),
+    text: z.string().optional(),
+    x: z.number().optional(),
+    y: z.number().optional(),
+    rotation: z.number().optional(),
+  }),
+  z.object({
     op: z.literal('add_junction'),
     x: z.number(),
     y: z.number(),
@@ -98,8 +106,11 @@ export const SchBatchOpSchema = z.discriminatedUnion('op', [
 ]);
 
 export const SchBatchRequestSchema = z.object({
-  ops: z.array(SchBatchOpSchema).min(1).max(1000),
+  ops: z.array(SchBatchOpSchema).min(1).max(1000).optional(),
   confirmWrite: z.boolean(),
+  dryRun: z.boolean().optional(),
+  verifyReadbackDelta: z.boolean().optional(),
+  neutralizeTextOnFailure: z.boolean().optional(),
   stopOnError: z.boolean().optional(),
   rollbackOnError: z.boolean().optional(),
   onSuccess: z.array(SchPostBatchHookSchema).optional(),
