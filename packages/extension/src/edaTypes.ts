@@ -59,10 +59,12 @@ export interface EdaRuntime {
   };
   dmt_EditorControl?: {
     openDocument?(uuid: string): Promise<unknown>;
+    saveDocument?(uuid?: string): Promise<boolean>;
     getCurrentDocumentInfo?(): Promise<EdaDocumentInfo | null>;
   };
   dmt_Project?: {
     getCurrentProjectInfo?(): Promise<{ uuid?: string; name?: string } | null>;
+    save?(): Promise<boolean>;
   };
   dmt_Schematic?: {
     save?(): Promise<boolean>;
@@ -157,12 +159,16 @@ export interface EdaRuntime {
   };
   pcb_Drc?: {
     check?(strict?: boolean, userInterface?: boolean): Promise<unknown>;
+    checkDetailed?(strict?: boolean): Promise<unknown>;
   };
   pcb_PrimitiveComponent?: {
     getAll?(): Promise<unknown[]>;
     get?(id: string): Promise<unknown>;
     modify?(id: string, prop: Record<string, unknown>): Promise<unknown>;
     delete?(ids: string | string[]): Promise<unknown>;
+  };
+  pcb_PrimitivePad?: {
+    getAll?(): Promise<unknown[]>;
   };
   pcb_PrimitiveLine?: {
     getAll?(): Promise<unknown[]>;
@@ -213,6 +219,14 @@ export interface EdaRuntime {
   };
   pcb_PrimitiveRegion?: {
     getAll?(): Promise<unknown[]>;
+    get?(id: string): Promise<unknown>;
+    create?(
+      net: string,
+      layer: number,
+      complexPolygon: unknown,
+      ruleType?: unknown,
+      regionName?: string,
+    ): Promise<unknown>;
     delete?(ids: string | string[]): Promise<unknown>;
   };
   sch_ManufactureData?: {

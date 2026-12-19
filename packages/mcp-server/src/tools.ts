@@ -366,12 +366,13 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
     'ee_batch_pcb_ops',
     {
       description:
-        'Execute up to 1000 PCB operations (move_component, delete_primitives, add_track, add_via, add_text, modify_text, rebuild_pours, drc, save) in a single transactional batch inside EasyEDA Pro with optional JSONL IdempotencyJournal resume and automatic rollback on failure.',
+        'Execute up to 1000 PCB operations (move_component, delete_primitives, add_track, add_via, add_text, modify_text, list_teardrops, delete_teardrops, drc, plus post-batch hooks rebuild_pours/save) in a single transactional batch inside EasyEDA Pro with optional JSONL IdempotencyJournal resume, post-batch hooks outside rollback scope, and automatic rollback on failure.',
       inputSchema: {
         ops: z.array(PcbBatchOpSchema).min(1).max(1000),
         confirmWrite: z.boolean(),
         stopOnError: z.boolean().optional(),
         rollbackOnError: z.boolean().optional(),
+        onSuccess: z.array(z.enum(['rebuild_pours', 'save'])).optional(),
         journalPath: z.string().min(1).optional(),
         boardUuid: z.string().min(1).optional(),
         batchId: z.string().min(1).optional(),
@@ -382,6 +383,7 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
       confirmWrite,
       stopOnError,
       rollbackOnError,
+      onSuccess,
       journalPath,
       boardUuid,
       batchId,
@@ -449,6 +451,7 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
             ops: pendingOps,
             stopOnError: stopOnError ?? true,
             rollbackOnError: rollbackOnError ?? true,
+            ...(onSuccess && onSuccess.length > 0 ? { onSuccess } : {}),
           },
           120_000,
         )) as PcbBatchApplyResult;

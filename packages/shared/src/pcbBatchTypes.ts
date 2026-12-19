@@ -6,6 +6,19 @@ export type PcbPrimitiveKind =
   | 'pour'
   | 'region';
 
+export type PcbPostBatchHook = 'rebuild_pours' | 'save';
+
+export interface PcbTeardropInfo {
+  id: string;
+  net: string;
+  layer: number;
+  regionName?: string;
+  ruleType?: unknown;
+  bbox?: { minX: number; minY: number; maxX: number; maxY: number };
+  orphanByGeometry: boolean;
+  orphanByDrc: boolean;
+}
+
 export type PcbBatchOp =
   | {
       op: 'move_component';
@@ -60,6 +73,13 @@ export type PcbBatchOp =
       mirror?: boolean;
       layer?: number;
     }
+  | { op: 'list_teardrops' }
+  | {
+      op: 'delete_teardrops';
+      ids?: string[];
+      orphanOnly?: boolean;
+      all?: boolean;
+    }
   | { op: 'rebuild_pours' }
   | { op: 'drc'; strict?: boolean; failOnViolations?: boolean }
   | { op: 'save' };
@@ -72,11 +92,26 @@ export interface IndexedPcbBatchOp {
 export interface PcbBatchOpResult {
   index: number;
   op: PcbBatchOp['op'];
-  status: 'ok' | 'skipped_committed' | 'failed' | 'rolled_back';
+  status: 'ok' | 'skipped_committed' | 'deferred_to_hook' | 'failed' | 'rolled_back';
   primitiveId?: string;
+  detail?: string;
+  data?: unknown;
+  error?: string;
+  durationMs: number;
+}
+
+export interface PcbBatchHookResult {
+  hook: PcbPostBatchHook;
+  ok: boolean;
+  status: 'ok' | 'gui-required' | 'bridge-required' | 'failed';
   detail?: string;
   error?: string;
   durationMs: number;
+}
+
+export interface PcbBatchDeferredOp {
+  index: number;
+  op: PcbPostBatchHook;
 }
 
 export interface PcbBatchApplyResult {
@@ -92,5 +127,8 @@ export interface PcbBatchApplyResult {
   rolledBackCount: number;
   rollbackErrors: string[];
   totalDurationMs: number;
+  deferredOps?: PcbBatchDeferredOp[];
+  hookResults?: PcbBatchHookResult[];
+  boardSaved?: boolean;
   results: PcbBatchOpResult[];
 }

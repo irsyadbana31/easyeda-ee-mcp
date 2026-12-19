@@ -156,6 +156,7 @@ export function resolveEdaRuntime(explicitEda?: EdaRuntime): EdaRuntime {
     sch_Drc: pickObj(roots, 'sch_Drc', 'SCH_Drc'),
     pcb_Drc: pickObj(roots, 'pcb_Drc', 'PCB_Drc'),
     pcb_PrimitiveComponent: pickObj(roots, 'pcb_PrimitiveComponent', 'PCB_PrimitiveComponent'),
+    pcb_PrimitivePad: pickObj(roots, 'pcb_PrimitivePad', 'PCB_PrimitivePad'),
     pcb_PrimitiveLine: pickObj(roots, 'pcb_PrimitiveLine', 'PCB_PrimitiveLine'),
     pcb_PrimitiveVia: pickObj(roots, 'pcb_PrimitiveVia', 'PCB_PrimitiveVia'),
     pcb_PrimitiveString: pickObj(roots, 'pcb_PrimitiveString', 'PCB_PrimitiveString'),

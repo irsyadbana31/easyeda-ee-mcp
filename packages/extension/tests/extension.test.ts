@@ -959,10 +959,14 @@ describe('EasyEDA Pro V4 Extension & Full E2E Chain', () => {
         ok: boolean;
         okCount: number;
         rolledBackCount: number;
+        deferredOps?: Array<{ index: number; op: string }>;
+        boardSaved?: boolean;
       };
       expect(activePcbUuid).toBe('pcb-doc-1');
       expect(res1.ok).toBe(true);
-      expect(res1.okCount).toBe(20);
+      expect(res1.okCount).toBe(18);
+      expect(res1.deferredOps).toHaveLength(2);
+      expect(res1.boardSaved).toBe(true);
       expect(res1.rolledBackCount).toBe(0);
       expect(comps.get('comp-d4')!.x).toBe(500);
       expect(texts.get('txt-rev')!.mirror).toBe(false);

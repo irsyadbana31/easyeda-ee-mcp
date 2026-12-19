@@ -175,7 +175,7 @@ describe('Phase 6 Production Gate Hardening', () => {
         bomCsv: 'bad,header\n1,2',
         pickPlaceCsv: '',
       }),
-    ).toThrow(/CSV_PARSE_EMPTY/);
+    ).toThrow(/BOM_HEADER_UNMAPPED/);
   });
 
   it('catches asymmetric courtyard overlaps (D4 inside SW2, Q4 under P1 & C19) from placement_context bounds & merges BOM', () => {

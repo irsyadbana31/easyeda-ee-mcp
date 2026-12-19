@@ -91,6 +91,60 @@ export const PcbKeepoutSnapshotSchema = z.object({
 });
 export type PcbKeepoutSnapshot = z.infer<typeof PcbKeepoutSnapshotSchema>;
 
+export const PcbPadShapeSchema = z.enum([
+  'rect',
+  'roundrect',
+  'circle',
+  'oval',
+  'polygon',
+]);
+export type PcbPadShape = z.infer<typeof PcbPadShapeSchema>;
+
+export const PcbPadSnapshotSchema = z.object({
+  id: z.string().optional(),
+  componentRef: z.string().min(1),
+  padNumber: z.string().min(1),
+  net: z.string().optional(),
+  layer: z.enum(['top', 'bottom', 'multi']).default('top'),
+  xMil: z.number(),
+  yMil: z.number(),
+  widthMil: z.number().positive(),
+  heightMil: z.number().positive(),
+  rotationDeg: z.number().default(0),
+  shape: PcbPadShapeSchema.default('rect'),
+  throughHole: z.boolean().optional(),
+  isThermalPad: z.boolean().optional(),
+  pasteExpansionMil: z.number().optional(),
+  hasPaste: z.boolean().optional(),
+});
+export type PcbPadSnapshot = z.infer<typeof PcbPadSnapshotSchema>;
+
+export const PcbSilkTextSnapshotSchema = z.object({
+  id: z.string().optional(),
+  text: z.string().min(1),
+  kind: z.enum(['free_text', 'designator']).default('free_text'),
+  componentRef: z.string().optional(),
+  layer: z.enum(['top', 'bottom']),
+  xMil: z.number(),
+  yMil: z.number(),
+  rotationDeg: z.number().default(0),
+  mirror: z.boolean().default(false),
+  fontSizeMil: z.number().positive().optional(),
+  strokeWidthMil: z.number().positive().optional(),
+  boundsMil: ComponentBoundsMilSchema.optional(),
+});
+export type PcbSilkTextSnapshot = z.infer<typeof PcbSilkTextSnapshotSchema>;
+
+export const BomParseMetaSchema = z.object({
+  parsedRows: z.number().int().nonnegative(),
+  mappedColumns: z.record(z.string()),
+  unmappedColumns: z.array(z.string()),
+  delimiter: z.enum([',', ';', '\t']).optional(),
+  missingRequired: z.array(z.string()).optional(),
+  headers: z.array(z.string()).optional(),
+});
+export type BomParseMeta = z.infer<typeof BomParseMetaSchema>;
+
 export const BoardSnapshotSchema = z.object({
   boardUuid: z.string().min(1),
   pcbUuid: z.string().optional(),
@@ -105,6 +159,9 @@ export const BoardSnapshotSchema = z.object({
   tracks: z.array(PcbTrackSnapshotSchema),
   vias: z.array(PcbViaSnapshotSchema),
   keepouts: z.array(PcbKeepoutSnapshotSchema),
+  pads: z.array(PcbPadSnapshotSchema).optional(),
+  silkTexts: z.array(PcbSilkTextSnapshotSchema).optional(),
+  bomParseMeta: BomParseMetaSchema.optional(),
 });
 export type BoardSnapshot = z.infer<typeof BoardSnapshotSchema>;
 

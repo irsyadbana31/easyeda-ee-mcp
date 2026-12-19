@@ -6,6 +6,8 @@ import {
   IdempotencyJournal,
   PatchPlanSchema,
   auditBomAndStock,
+  auditPadPairs,
+  auditSilkBounds,
   computeCompiledCallHash,
   computeStepHash,
   mergeAndSimulatePatches,
@@ -34,17 +36,31 @@ export function registerSidecarTools(server: McpServer): void {
     'sidecar_audit_snapshot',
     {
       description:
-        'Audit a BoardSnapshot offline for PCB DFM/geometry issues (courtyard overlap, 90° bends, 0.5oz inner trace width, decoupling distance, via-in-pad, antenna keepout) and BOM/LCSC MPN mismatch + optional live LCSC stock check.',
+        'Audit a BoardSnapshot offline for PCB DFM/geometry issues (pad-pair overlap & paste aperture, silkscreen GTO/GBO bounds, courtyard overlap, 90° bends, 0.5oz inner trace width, decoupling distance, via-in-pad, antenna keepout) and BOM/LCSC MPN mismatch + optional live LCSC stock check.',
       inputSchema: {
         snapshot: BoardSnapshotSchema,
         checkLiveStock: z.boolean().optional(),
         strictLiveStock: z.boolean().optional(),
         minStock: z.number().int().positive().optional(),
+        padGapWarnMil: z.number().positive().optional(),
+        silkOverhangAllow: z.array(z.string().min(1)).optional(),
       },
     },
-    async ({ snapshot, checkLiveStock, strictLiveStock, minStock }) => {
+    async ({
+      snapshot,
+      checkLiveStock,
+      strictLiveStock,
+      minStock,
+      padGapWarnMil,
+      silkOverhangAllow,
+    }) => {
       try {
-        const pcbDiagnostics = runPcbDfmLint(snapshot);
+        const pcbDiagnostics = runPcbDfmLint(snapshot, {
+          padGapWarnMil,
+          silkOverhangAllow,
+        });
+        const padAudit = auditPadPairs(snapshot, { padGapWarnMil });
+        const silkAudit = auditSilkBounds(snapshot, { silkOverhangAllow });
         const bomResult = await auditBomAndStock(snapshot, {
           checkLiveStock: checkLiveStock ?? false,
           strictLiveStock: strictLiveStock ?? true,
@@ -60,6 +76,15 @@ export function registerSidecarTools(server: McpServer): void {
           warningCount,
           basicCount: bomResult.basicCount,
           extendedCount: bomResult.extendedCount,
+          padOverlapCount: padAudit.padOverlapCount,
+          padGapTightCount: padAudit.padGapTightCount,
+          minPadGapMil: padAudit.minPadGapMil,
+          tightestPadPair: padAudit.tightestPadPair,
+          silkOffBoardCount: silkAudit.silkOffBoardCount,
+          gtoBoundsMil: silkAudit.gtoBoundsMil,
+          gboBoundsMil: silkAudit.gboBoundsMil,
+          allowedOverhang: silkAudit.allowedOverhang,
+          ...(snapshot.bomParseMeta ? { bomParseMeta: snapshot.bomParseMeta } : {}),
           diagnostics,
         });
       } catch (err) {

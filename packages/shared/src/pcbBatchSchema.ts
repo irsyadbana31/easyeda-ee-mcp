@@ -9,6 +9,8 @@ export const PcbPrimitiveKindSchema = z.enum([
   'region',
 ]);
 
+export const PcbPostBatchHookSchema = z.enum(['rebuild_pours', 'save']);
+
 export const PcbBatchOpSchema = z.discriminatedUnion('op', [
   z.object({
     op: z.literal('move_component'),
@@ -63,6 +65,13 @@ export const PcbBatchOpSchema = z.discriminatedUnion('op', [
     mirror: z.boolean().optional(),
     layer: z.number().int().optional(),
   }),
+  z.object({ op: z.literal('list_teardrops') }),
+  z.object({
+    op: z.literal('delete_teardrops'),
+    ids: z.array(z.string().min(1)).min(1).optional(),
+    orphanOnly: z.boolean().optional(),
+    all: z.boolean().optional(),
+  }),
   z.object({ op: z.literal('rebuild_pours') }),
   z.object({
     op: z.literal('drc'),
@@ -77,6 +86,7 @@ export const PcbBatchRequestSchema = z.object({
   confirmWrite: z.boolean(),
   stopOnError: z.boolean().optional(),
   rollbackOnError: z.boolean().optional(),
+  onSuccess: z.array(PcbPostBatchHookSchema).optional(),
   journalPath: z.string().min(1).optional(),
   boardUuid: z.string().min(1).optional(),
   batchId: z.string().min(1).optional(),

@@ -1,6 +1,11 @@
 import type { VerificationDiagnostic } from '@easyeda-ee-mcp/shared';
 import { parseFarads, parseOhms } from '@easyeda-ee-mcp/ee-verifier';
-import type { BoardSnapshot, ComponentRole, PcbComponentSnapshot } from './snapshotTypes.js';
+import type {
+  BoardSnapshot,
+  BomParseMeta,
+  ComponentRole,
+  PcbComponentSnapshot,
+} from './snapshotTypes.js';
 
 export interface LcscPartMetadata {
   lcsc: string;
@@ -201,6 +206,25 @@ export async function auditBomAndStock(
   const fetcher = options.fetcher ?? defaultLcscFetcher;
   const concurrency = options.concurrency ?? 3;
 
+  if (
+    snapshot.bomParseMeta &&
+    ((snapshot.bomParseMeta.missingRequired &&
+      snapshot.bomParseMeta.missingRequired.length > 0) ||
+      snapshot.bomParseMeta.parsedRows === 0)
+  ) {
+    const foundHeaders = (snapshot.bomParseMeta.headers ?? []).join(', ') || '(none)';
+    const missing = (snapshot.bomParseMeta.missingRequired ?? []).join(', ') || 'rows';
+    diagnostics.push({
+      code: 'BOM_HEADER_UNMAPPED',
+      severity: 'error',
+      category: 'erc',
+      message: `BOM CSV failed column mapping (missing: ${missing}; parsedRows=${snapshot.bomParseMeta.parsedRows}). Headers found: [${foundHeaders}].`,
+      suggestion:
+        'Ensure BOM CSV contains recognizable designator (reference/designator/refdes/ref) and LCSC (lcsc/lcsc part/supplier part) columns.',
+    });
+    return { diagnostics, basicCount: 0, extendedCount: 0 };
+  }
+
   if (snapshot.components.length === 0) {
     diagnostics.push({
       code: 'BOM_EMPTY_SNAPSHOT',
@@ -347,15 +371,51 @@ export async function auditBomAndStock(
   return { diagnostics, basicCount, extendedCount };
 }
 
-function parseDelimitedRows(text: string): Array<Record<string, string>> {
+function normalizeHeaderKey(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_#-]+/g, '');
+}
+
+function sniffDelimiter(headerLine: string): ',' | ';' | '\t' {
+  const counts: Record<',' | ';' | '\t', number> = { ',': 0, ';': 0, '\t': 0 };
+  let inQuotes = false;
+  for (let i = 0; i < headerLine.length; i++) {
+    const ch = headerLine[i];
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+    } else if (!inQuotes && (ch === ',' || ch === ';' || ch === '\t')) {
+      counts[ch]++;
+    }
+  }
+  if (counts['\t'] >= counts[';'] && counts['\t'] >= counts[','] && counts['\t'] > 0) {
+    return '\t';
+  }
+  if (counts[';'] > counts[',']) {
+    return ';';
+  }
+  return ',';
+}
+
+interface ParsedDelimitedTable {
+  delimiter: ',' | ';' | '\t';
+  rawHeaders: string[];
+  normalizedHeaders: string[];
+  rows: Array<{ raw: Record<string, string>; norm: Record<string, string> }>;
+}
+
+function parseDelimitedTable(text: string): ParsedDelimitedTable {
   const cleaned = text.replace(/^\uFEFF/, '');
   const lines = cleaned
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter((l) => l.length > 0);
-  if (lines.length < 2) return [];
+  if (lines.length === 0) {
+    return { delimiter: ',', rawHeaders: [], normalizedHeaders: [], rows: [] };
+  }
 
-  const delimiter = lines[0].includes('\t') ? '\t' : ',';
+  const delimiter = sniffDelimiter(lines[0]);
   const splitLine = (line: string): string[] => {
     const out: string[] = [];
     let cur = '';
@@ -363,7 +423,12 @@ function parseDelimitedRows(text: string): Array<Record<string, string>> {
     for (let i = 0; i < line.length; i++) {
       const ch = line[i];
       if (ch === '"') {
-        inQuotes = !inQuotes;
+        if (inQuotes && line[i + 1] === '"') {
+          cur += '"';
+          i++;
+        } else {
+          inQuotes = !inQuotes;
+        }
       } else if (ch === delimiter && !inQuotes) {
         out.push(cur.trim());
         cur = '';
@@ -375,17 +440,80 @@ function parseDelimitedRows(text: string): Array<Record<string, string>> {
     return out;
   };
 
-  const headers = splitLine(lines[0]).map((h) => h.toLowerCase());
-  const rows: Array<Record<string, string>> = [];
+  const rawHeaders = splitLine(lines[0]);
+  const normalizedHeaders = rawHeaders.map(normalizeHeaderKey);
+  const rows: Array<{ raw: Record<string, string>; norm: Record<string, string> }> = [];
   for (let i = 1; i < lines.length; i++) {
     const cols = splitLine(lines[i]);
-    const row: Record<string, string> = {};
-    headers.forEach((h, idx) => {
-      row[h] = cols[idx] ?? '';
+    if (cols.every((c) => c === '')) continue;
+    const raw: Record<string, string> = {};
+    const norm: Record<string, string> = {};
+    rawHeaders.forEach((h, idx) => {
+      const val = cols[idx] ?? '';
+      raw[h.toLowerCase()] = val;
+      norm[normalizedHeaders[idx]] = val;
     });
-    rows.push(row);
+    rows.push({ raw, norm });
   }
-  return rows;
+  return { delimiter, rawHeaders, normalizedHeaders, rows };
+}
+
+const BOM_COLUMN_ALIASES: Record<
+  'designator' | 'lcsc' | 'qty' | 'value' | 'footprint' | 'mpn' | 'dnp',
+  string[]
+> = {
+  designator: ['reference', 'designator', 'designators', 'refdes', 'ref'],
+  lcsc: [
+    'lcsc',
+    'lcscpart',
+    'lcscpartnumber',
+    'lcscpartname',
+    'supplierpart',
+    'jlcpcbpart',
+  ],
+  qty: ['quantity', 'qty', 'count'],
+  value: ['value', 'comment', 'device'],
+  footprint: ['footprint', 'package'],
+  mpn: ['mpn', 'manufacturerpart', 'manufacturerpartnumber', 'partnumber'],
+  dnp: ['dnp', 'bom', 'mounted'],
+};
+
+function mapBomColumns(rawHeaders: string[]): {
+  mappedColumns: Record<string, string>;
+  mappedNormKeys: Record<string, string>;
+  unmappedColumns: string[];
+  missingRequired: string[];
+} {
+  const normToRaw = new Map<string, string>();
+  for (const raw of rawHeaders) {
+    const nk = normalizeHeaderKey(raw);
+    if (nk && !normToRaw.has(nk)) {
+      normToRaw.set(nk, raw);
+    }
+  }
+
+  const mappedColumns: Record<string, string> = {};
+  const mappedNormKeys: Record<string, string> = {};
+  const usedRaw = new Set<string>();
+
+  for (const [canonical, aliases] of Object.entries(BOM_COLUMN_ALIASES)) {
+    for (const alias of aliases) {
+      const raw = normToRaw.get(alias);
+      if (raw && !usedRaw.has(raw)) {
+        mappedColumns[canonical] = raw;
+        mappedNormKeys[canonical] = alias;
+        usedRaw.add(raw);
+        break;
+      }
+    }
+  }
+
+  const unmappedColumns = rawHeaders.filter((h) => h.trim() !== '' && !usedRaw.has(h));
+  const missingRequired: string[] = [];
+  if (!mappedColumns.designator) missingRequired.push('designator');
+  if (!mappedColumns.lcsc) missingRequired.push('lcsc');
+
+  return { mappedColumns, mappedNormKeys, unmappedColumns, missingRequired };
 }
 
 function parseCoordToMil(raw: string, assumeMm = false): number {
@@ -512,14 +640,22 @@ export function parseEasyEdaCsvMaps(params: {
 }): {
   bomByRef: Map<string, ParsedBomRow>;
   pnpByRef: Map<string, ParsedPnpRow>;
+  bomMeta?: BomParseMeta;
 } {
   const bomByRef = new Map<string, ParsedBomRow>();
   const pnpByRef = new Map<string, ParsedPnpRow>();
+  let bomMeta: BomParseMeta | undefined;
 
   if (params.pickPlaceCsv) {
-    const pnpRows = parseDelimitedRows(params.pickPlaceCsv);
-    for (const row of pnpRows) {
-      const ref = (row['designator'] || row['reference'] || row['ref'] || '').trim();
+    const pnpTable = parseDelimitedTable(params.pickPlaceCsv);
+    for (const { raw: row, norm } of pnpTable.rows) {
+      const ref = (
+        norm['designator'] ||
+        norm['reference'] ||
+        norm['refdes'] ||
+        norm['ref'] ||
+        ''
+      ).trim();
       if (!ref) continue;
       const xKey = ['mid x', 'center-x(mm)', 'center-x(mil)', 'pad x', 'x'].find(
         (k) => row[k] !== undefined && row[k] !== '',
@@ -529,11 +665,11 @@ export function parseEasyEdaCsvMaps(params: {
       );
       const xMil = xKey ? parseCoordToMil(row[xKey], xKey.includes('(mm)')) : 0;
       const yMil = yKey ? parseCoordToMil(row[yKey], yKey.includes('(mm)')) : 0;
-      const rotationDeg = Number.parseFloat(row['rotation'] || row['rot'] || '0') || 0;
-      const layerRaw = (row['layer'] || 'top').trim().toLowerCase();
+      const rotationDeg = Number.parseFloat(norm['rotation'] || norm['rot'] || '0') || 0;
+      const layerRaw = (norm['layer'] || 'top').trim().toLowerCase();
       const layer: 'top' | 'bottom' =
         layerRaw === 'b' || layerRaw.includes('bot') ? 'bottom' : 'top';
-      const bomFlag = (row['bom'] || row['mounted'] || '').trim().toLowerCase();
+      const bomFlag = (norm['bom'] || norm['mounted'] || '').trim().toLowerCase();
       const dnp = bomFlag === 'no' || bomFlag === 'false' || bomFlag === 'dnp';
 
       pnpByRef.set(ref, {
@@ -542,60 +678,74 @@ export function parseEasyEdaCsvMaps(params: {
         yMil,
         rotationDeg,
         layer,
-        footprint: row['footprint'] || undefined,
-        device: row['device'] || row['comment'] || row['value'] || undefined,
+        footprint: norm['footprint'] || norm['package'] || undefined,
+        device: norm['device'] || norm['comment'] || norm['value'] || undefined,
         dnp,
       });
     }
   }
 
   if (params.bomCsv) {
-    const bomRows = parseDelimitedRows(params.bomCsv);
-    for (const row of bomRows) {
-      const desRaw =
-        row['reference'] ||
-        row['designator'] ||
-        row['designators'] ||
-        row['ref'] ||
-        '';
-      const refs = desRaw
-        .split(/[\s,;]+/)
-        .map((r) => r.trim())
-        .filter(Boolean);
+    const bomTable = parseDelimitedTable(params.bomCsv);
+    const colMap = mapBomColumns(bomTable.rawHeaders);
+    let parsedRows = 0;
 
-      const value = row['value'] || row['comment'] || row['device'] || 'UNKNOWN';
-      const lcsc =
-        row['lcsc'] ||
-        row['lcsc part'] ||
-        row['lcsc part name'] ||
-        row['supplier part'] ||
-        row['jlcpcb part #'] ||
-        undefined;
-      const mpn =
-        row['mpn'] ||
-        row['manufacturer part'] ||
-        row['manufacturer part number'] ||
-        undefined;
-      const footprint = row['footprint'] || undefined;
-      const dnpFlag = (row['dnp'] || row['bom'] || row['mounted'] || '')
-        .trim()
-        .toLowerCase();
-      const dnp = dnpFlag === 'no' || dnpFlag === 'false' || dnpFlag === 'dnp' || dnpFlag === 'yes' && row['dnp'] !== undefined;
+    if (colMap.missingRequired.length === 0) {
+      for (const { norm } of bomTable.rows) {
+        const desRaw = colMap.mappedNormKeys.designator
+          ? (norm[colMap.mappedNormKeys.designator] ?? '')
+          : '';
+        const refs = desRaw
+          .split(/[\s,;]+/)
+          .map((r) => r.trim())
+          .filter(Boolean);
+        if (refs.length === 0) continue;
+        parsedRows++;
 
-      for (const ref of refs) {
-        bomByRef.set(ref, {
-          ref,
-          value,
-          lcsc: lcsc?.trim() || undefined,
-          mpn: mpn?.trim() || undefined,
-          footprint: footprint?.trim() || undefined,
-          dnp,
-        });
+        const value =
+          (colMap.mappedNormKeys.value ? norm[colMap.mappedNormKeys.value] : '') ||
+          'UNKNOWN';
+        const lcsc = colMap.mappedNormKeys.lcsc
+          ? norm[colMap.mappedNormKeys.lcsc]
+          : undefined;
+        const mpn = colMap.mappedNormKeys.mpn
+          ? norm[colMap.mappedNormKeys.mpn]
+          : undefined;
+        const footprint = colMap.mappedNormKeys.footprint
+          ? norm[colMap.mappedNormKeys.footprint]
+          : undefined;
+        const dnpKey = colMap.mappedNormKeys.dnp;
+        const dnpFlag = dnpKey ? (norm[dnpKey] ?? '').trim().toLowerCase() : '';
+        const dnp =
+          dnpFlag === 'no' ||
+          dnpFlag === 'false' ||
+          dnpFlag === 'dnp' ||
+          (dnpFlag === 'yes' && dnpKey === 'dnp');
+
+        for (const ref of refs) {
+          bomByRef.set(ref, {
+            ref,
+            value,
+            lcsc: lcsc?.trim() || undefined,
+            mpn: mpn?.trim() || undefined,
+            footprint: footprint?.trim() || undefined,
+            dnp,
+          });
+        }
       }
     }
+
+    bomMeta = {
+      parsedRows,
+      mappedColumns: colMap.mappedColumns,
+      unmappedColumns: colMap.unmappedColumns,
+      delimiter: bomTable.delimiter,
+      missingRequired: colMap.missingRequired,
+      headers: bomTable.rawHeaders,
+    };
   }
 
-  return { bomByRef, pnpByRef };
+  return { bomByRef, pnpByRef, bomMeta };
 }
 
 export function parseEasyEdaCsvToSnapshot(params: {
@@ -607,10 +757,22 @@ export function parseEasyEdaCsvToSnapshot(params: {
   bomCsv: string;
   pickPlaceCsv: string;
 }): BoardSnapshot {
-  const { bomByRef, pnpByRef } = parseEasyEdaCsvMaps({
+  const { bomByRef, pnpByRef, bomMeta } = parseEasyEdaCsvMaps({
     bomCsv: params.bomCsv,
     pickPlaceCsv: params.pickPlaceCsv,
   });
+
+  if (
+    bomMeta &&
+    ((bomMeta.missingRequired && bomMeta.missingRequired.length > 0) ||
+      bomMeta.parsedRows === 0)
+  ) {
+    const foundHeaders = (bomMeta.headers ?? []).join(', ') || '(none)';
+    const missing = (bomMeta.missingRequired ?? []).join(', ') || 'rows';
+    throw new Error(
+      `BOM_HEADER_UNMAPPED: missing required BOM column(s) [${missing}] (parsedRows=${bomMeta.parsedRows}). Found headers: [${foundHeaders}]`,
+    );
+  }
 
   const allRefs = new Set<string>([...bomByRef.keys(), ...pnpByRef.keys()]);
   const components: PcbComponentSnapshot[] = [];
@@ -658,5 +820,6 @@ export function parseEasyEdaCsvToSnapshot(params: {
     tracks: [],
     vias: [],
     keepouts: [],
+    bomParseMeta: bomMeta,
   };
 }

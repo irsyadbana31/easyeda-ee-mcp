@@ -4,6 +4,12 @@ import type {
   NetClass,
   PcbComponentSnapshot,
 } from './snapshotTypes.js';
+import { auditPadPairs, auditSilkBounds } from './pcbGeometryAudit.js';
+
+export interface PcbDfmLintOptions {
+  padGapWarnMil?: number;
+  silkOverhangAllow?: string[];
+}
 
 interface Box {
   x1: number;
@@ -53,7 +59,10 @@ const OUTER_MIN_WIDTH_MIL: Record<NetClass, number> = {
   power_high: 60,
 };
 
-export function runPcbDfmLint(snapshot: BoardSnapshot): VerificationDiagnostic[] {
+export function runPcbDfmLint(
+  snapshot: BoardSnapshot,
+  options: PcbDfmLintOptions = {},
+): VerificationDiagnostic[] {
   const diagnostics: VerificationDiagnostic[] = [];
 
   // 1. Courtyard overlap check
@@ -281,6 +290,18 @@ export function runPcbDfmLint(snapshot: BoardSnapshot): VerificationDiagnostic[]
       suggestion: `Add 3 global fiducials, >=2 M3 mounting holes, and oscilloscope test points.`,
     });
   }
+
+  // 8. Pad-pair overlap & paste aperture audit (P9.1)
+  const padAudit = auditPadPairs(snapshot, {
+    padGapWarnMil: options.padGapWarnMil,
+  });
+  diagnostics.push(...padAudit.diagnostics);
+
+  // 9. Silkscreen GTO/GBO bounds vs board outline audit (P9.5)
+  const silkAudit = auditSilkBounds(snapshot, {
+    silkOverhangAllow: options.silkOverhangAllow,
+  });
+  diagnostics.push(...silkAudit.diagnostics);
 
   return diagnostics;
 }
