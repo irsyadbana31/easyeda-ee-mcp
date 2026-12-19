@@ -63,7 +63,7 @@ All 6 sidecar tools run **without touching the EasyEDA bridge**:
 npm install
 npm run build
 npm run typecheck
-npm test              # Runs 12 test suites / 78 Vitest tests
+npm test              # Runs 12 test suites / 81 Vitest tests
 npm run demo:svg      # Generates EE-style SVG preview
 npm run demo:verify   # Runs ERC + EE assertions on ESP32-S3 demo
 npm run pack:eext     # Builds packages/extension/dist/easyeda-ee-mcp-bridge.eext

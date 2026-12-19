@@ -142,6 +142,9 @@ export interface SchReadbackDeltaCheck {
   expectedDelta: Record<string, number>;
   actualDelta: Record<string, number>;
   mismatches: Array<{ kind: string; expected: number; actual: number }>;
+  missingCreatedIds?: string[];
+  lingeringDeletedIds?: string[];
+  warnings?: string[];
 }
 
 export interface SchBatchApplyResult {

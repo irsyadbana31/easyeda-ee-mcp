@@ -277,6 +277,13 @@ export async function handleReadSchematicSnapshot(
     netPorts,
   });
 
+  const hasComponentsApi = typeof eda.sch_PrimitiveComponent?.getAll === 'function';
+  const filteredMissingKinds = missingKinds.filter((k) => {
+    // On EasyEDA Pro 4.1.128, netFlags and netPorts live inside sch_PrimitiveComponent.getAll()
+    if ((k === 'netFlags' || k === 'netPorts') && hasComponentsApi) return false;
+    return true;
+  });
+
   const snapshot: LiveSchematicSnapshot & { componentCount: number; wireCount: number } = {
     ...(projectUuid ? { projectUuid } : {}),
     ...(projectName ? { projectName } : {}),
@@ -293,7 +300,7 @@ export async function handleReadSchematicSnapshot(
       junctions: junctions.length,
       noConnects: noConnects.length,
     },
-    ...(missingKinds.length > 0 ? { missingKinds } : {}),
+    ...(filteredMissingKinds.length > 0 ? { missingKinds: filteredMissingKinds } : {}),
     componentCount: detailedComponents.length,
     wireCount: wires.length,
     capabilities: {

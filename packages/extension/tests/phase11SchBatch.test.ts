@@ -518,4 +518,110 @@ describe('Phase 11: Atomic Schematic Batch Engine & Typed Live Snapshot', () => 
     expect(r1.y).toBe(300);
     expect(r1.rotation).toBe(0);
   });
+
+  it('Phase 11.2 Defect 1 regression: tolerates EasyEDA move_component zero-length stub wire cleanup with warning while still failing silent no-ops', async () => {
+    const { eda, state } = createMockSchEda();
+    const origModify = eda.sch_PrimitiveComponent!.modify!;
+    eda.sch_PrimitiveComponent!.modify = async (id, prop) => {
+      // Simulate EasyEDA 4.1.128 auto-deleting an old zero-length wire stub when moving a component
+      const idx = state.wires.findIndex((w) => w.primitiveId === 'w_old1');
+      if (idx >= 0) state.wires.splice(idx, 1);
+      return origModify(id, prop);
+    };
+
+    const res = (await handleBridgeRequest(eda, 'schematic.batch_apply', {
+      ops: [
+        { index: 0, op: { op: 'move_component', ref: 'R1', x: 520, y: 410, rotation: 180 } },
+        { index: 1, op: { op: 'add_wire', points: [300, 300, 420, 300], net: 'EE_P11_TEST' } },
+      ],
+    })) as SchBatchApplyResult;
+
+    expect(res.ok).toBe(true);
+    expect(res.readbackDelta?.ok).toBe(true);
+    expect(res.readbackDelta?.warnings?.length).toBe(1);
+    expect(res.readbackDelta?.warnings?.[0]).toMatch(/auto-cleaned 1 zero-length stub/);
+  });
+
+  it('Phase 11.2 Defect 2 regression: falls back to single-string delete when SCH_PrimitiveRectangle.delete rejects array input', async () => {
+    const { eda, state } = createMockSchEda();
+    const origDel = eda.sch_PrimitiveRectangle!.delete!;
+    eda.sch_PrimitiveRectangle!.delete = async (ids) => {
+      if (Array.isArray(ids)) {
+        throw new Error('错误：删除操作无法正确执行，可能是图元的 ID 不正确或数据格式错误。');
+      }
+      return origDel(ids);
+    };
+
+    const res = (await handleBridgeRequest(eda, 'schematic.batch_apply', {
+      ops: [{ index: 0, op: { op: 'delete_primitives', kind: 'rectangle', ids: ['rect_1'] } }],
+    })) as SchBatchApplyResult;
+
+    expect(res.ok).toBe(true);
+    expect(state.rectangles).toHaveLength(0);
+    expect(res.readbackDelta?.ok).toBe(true);
+  });
+
+  it('Phase 11.2 Defect 3 regression: captures & restores netflag/netport from sch_PrimitiveComponent when getAll is absent, and never falsely marks unrolled ops as rolled_back', async () => {
+    const { eda, state } = createMockSchEda();
+    // Simulate EasyEDA Pro 4.1.128 where SCH_PrimitiveNetFlag/NetPort have no getAll()
+    // and delete routes through sch_PrimitiveComponent.delete
+    eda.sch_PrimitiveNetFlag = {
+      create: async (identification, net, x, y, rotation) => {
+        const f = {
+          primitiveId: `nf_re_${state.nextId++}`,
+          componentType: 'netflag',
+          identification,
+          name: net,
+          net,
+          x,
+          y,
+          rotation,
+        };
+        state.components.push(f);
+        return f;
+      },
+      delete: eda.sch_PrimitiveComponent!.delete,
+    };
+    eda.sch_PrimitiveNetPort = {
+      create: async (type, net, x, y, rotation) => {
+        const p = {
+          primitiveId: `np_re_${state.nextId++}`,
+          componentType: 'netport',
+          type,
+          name: net,
+          net,
+          x,
+          y,
+          rotation,
+        };
+        state.components.push(p);
+        return p;
+      },
+      delete: eda.sch_PrimitiveComponent!.delete,
+    };
+
+    // Verify snapshot does not falsely report netFlags/netPorts in missingKinds
+    const snap = (await handleBridgeRequest(eda, 'schematic.read_snapshot')) as {
+      missingKinds?: string[];
+    };
+    expect(snap.missingKinds ?? []).not.toContain('netFlags');
+    expect(snap.missingKinds ?? []).not.toContain('netPorts');
+
+    // Delete netflag + netport, then fail on op 2 => both MUST be restored via rollback!
+    const res = (await handleBridgeRequest(eda, 'schematic.batch_apply', {
+      ops: [
+        { index: 0, op: { op: 'delete_primitives', kind: 'netflag', ids: ['c_nf1'] } },
+        { index: 1, op: { op: 'delete_primitives', kind: 'netport', ids: ['c_np1'] } },
+        { index: 2, op: { op: 'add_wire', points: [0, 0, 50, 50], net: 'FORCE_FAIL' } },
+      ],
+    })) as SchBatchApplyResult;
+
+    expect(res.ok).toBe(false);
+    expect(res.rolledBackCount).toBe(2);
+    expect(res.rollbackIncomplete).toBeUndefined();
+    expect(res.rollbackIdMap?.c_nf1).toBeTruthy();
+    expect(res.rollbackIdMap?.c_np1).toBeTruthy();
+    expect(state.components.filter((c) => c.componentType === 'netflag')).toHaveLength(1);
+    expect(state.components.filter((c) => c.componentType === 'netport')).toHaveLength(1);
+  });
 });

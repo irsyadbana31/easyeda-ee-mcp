@@ -58,25 +58,114 @@ function getPrimitiveApi(eda: EdaRuntime, kind: SchPrimitiveKind) {
   }
 }
 
-async function readKindCounts(eda: EdaRuntime): Promise<Record<string, number>> {
-  const countOf = async (api: { getAll?(): Promise<unknown[]> } | undefined) => {
-    if (typeof api?.getAll !== 'function') return -1;
+function isCompOfKind(raw: unknown, kind: 'netflag' | 'netport'): boolean {
+  const norm = normalizeComponent(raw);
+  const ct = (norm.componentType ?? '').toLowerCase();
+  if (kind === 'netflag') {
+    return ct === 'netflag' || ct === 'net_flag' || ct === 'power' || ct === 'gnd';
+  }
+  return ct === 'netport' || ct === 'net_port';
+}
+
+/**
+ * Read all primitives for a given kind, falling back to sch_PrimitiveComponent.getAll()
+ * for netflag/netport on EasyEDA Pro 4.1.128 where SCH_PrimitiveNetFlag/NetPort lack getAll().
+ */
+async function readAllForKind(
+  eda: EdaRuntime,
+  kind: SchPrimitiveKind,
+): Promise<unknown[] | null> {
+  const api = getPrimitiveApi(eda, kind);
+  if (typeof api?.getAll === 'function') {
     try {
       const list = await api.getAll();
-      return Array.isArray(list) ? list.length : -1;
+      if (Array.isArray(list)) {
+        if ((kind === 'netflag' || kind === 'netport') && list.length === 0 && typeof eda.sch_PrimitiveComponent?.getAll === 'function') {
+          const allComps = await eda.sch_PrimitiveComponent.getAll().catch(() => []);
+          const derived = allComps.filter((c) => isCompOfKind(c, kind));
+          if (derived.length > 0) return derived;
+        }
+        return list;
+      }
     } catch {
-      return -1;
+      // fall through
     }
-  };
-  return {
-    wire: await countOf(eda.sch_PrimitiveWire),
-    netflag: await countOf(eda.sch_PrimitiveNetFlag),
-    netport: await countOf(eda.sch_PrimitiveNetPort),
-    rectangle: await countOf(eda.sch_PrimitiveRectangle),
-    text: await countOf(eda.sch_PrimitiveText),
-    junction: await countOf(eda.sch_PrimitiveJunction),
-    noconnect: await countOf(eda.sch_PrimitiveNoConnect),
-  };
+  }
+  if ((kind === 'netflag' || kind === 'netport') && typeof eda.sch_PrimitiveComponent?.getAll === 'function') {
+    try {
+      const allComps = await eda.sch_PrimitiveComponent.getAll();
+      return Array.isArray(allComps) ? allComps.filter((c) => isCompOfKind(c, kind)) : [];
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Invoke native EasyEDA delete with multi-form fallback:
+ * 1) api.delete(ids[]) (batch array)
+ * 2) per-item api.delete(id) (single string — required by SCH_PrimitiveRectangle on 4.1.128)
+ * 3) per-item api.delete(rawObject) (primitive instance fallback)
+ */
+async function invokePrimitiveDelete(
+  delFn: (ids: string | string[]) => Promise<unknown>,
+  ids: string[],
+  capturedById: Map<string, unknown>,
+): Promise<{ ok: boolean; lastError?: string }> {
+  let lastError: string | undefined;
+  try {
+    const batchRes = await delFn(ids);
+    if (batchRes !== false) return { ok: true };
+    lastError = 'delete(ids[]) returned false';
+  } catch (err) {
+    lastError = err instanceof Error ? err.message : String(err);
+  }
+
+  // Fallback 2: per-item single string id
+  let allSingleOk = true;
+  for (const id of ids) {
+    let itemOk = false;
+    try {
+      const singleRes = await delFn(id);
+      if (singleRes !== false) itemOk = true;
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+    }
+    if (!itemOk && capturedById.has(id)) {
+      // Fallback 3: pass captured primitive object directly
+      try {
+        const rawRes = await delFn(capturedById.get(id) as unknown as string);
+        if (rawRes !== false) itemOk = true;
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : String(err);
+      }
+    }
+    if (!itemOk) {
+      allSingleOk = false;
+      break;
+    }
+  }
+
+  return allSingleOk ? { ok: true } : { ok: false, lastError };
+}
+
+async function readKindCounts(eda: EdaRuntime): Promise<Record<string, number>> {
+  const kinds: SchPrimitiveKind[] = [
+    'wire',
+    'netflag',
+    'netport',
+    'rectangle',
+    'text',
+    'junction',
+    'noconnect',
+  ];
+  const out: Record<string, number> = {};
+  for (const kind of kinds) {
+    const list = await readAllForKind(eda, kind);
+    out[kind] = list ? list.length : -1;
+  }
+  return out;
 }
 
 function wireKey(w: { points: number[]; net?: string }): string {
@@ -449,8 +538,28 @@ export async function handleSchBatchApply(
   };
 
   const results: SchBatchOpResult[] = [];
-  const rollbackStack: Array<{ label: string; targetIds?: string[]; undo: () => Promise<void> }> =
-    [];
+  const rollbackStack: Array<{
+    opIndex: number;
+    label: string;
+    targetIds?: string[];
+    undo: () => Promise<void>;
+  }> = [];
+  const mutatingOpLabels = new Map<number, string>();
+  const createdIdsByKind: Record<string, string[]> = {};
+  const deletedIdsByKind: Record<string, string[]> = {};
+  let hadMoveComponent = false;
+
+  const trackCreated = (kind: string, id?: string) => {
+    if (!id) return;
+    if (!createdIdsByKind[kind]) createdIdsByKind[kind] = [];
+    createdIdsByKind[kind].push(id);
+  };
+  const trackDeleted = (kind: string, ids: string[]) => {
+    if (ids.length === 0) return;
+    if (!deletedIdsByKind[kind]) deletedIdsByKind[kind] = [];
+    deletedIdsByKind[kind].push(...ids);
+  };
+
   const rollbackIdMap: Record<string, string> = {};
   const rollbackIncomplete: string[] = [];
   const textNeutralized: string[] = [];
@@ -502,16 +611,20 @@ export async function handleSchBatchApply(
           }
 
           const capturedItems: Array<{ oldId: string; raw: unknown }> = [];
-          if (typeof api?.getAll === 'function') {
-            const allBefore = await api.getAll().catch(() => []);
+          const capturedById = new Map<string, unknown>();
+          const allBefore = await readAllForKind(eda, op.kind);
+          if (allBefore) {
             const idSet = new Set(op.ids);
             for (const entry of allBefore) {
               const eid = extractPrimitiveId(entry);
-              if (eid && idSet.has(eid)) capturedItems.push({ oldId: eid, raw: entry });
+              if (eid && idSet.has(eid)) {
+                capturedItems.push({ oldId: eid, raw: entry });
+                capturedById.set(eid, entry);
+              }
             }
           }
 
-          const delRes = await delFn(op.ids);
+          const delOutcome = await invokePrimitiveDelete(delFn, op.ids, capturedById);
           let actuallyDeletedCount = capturedItems.length > 0 ? capturedItems.length : op.ids.length;
           let neutralizedThisOp = false;
 
@@ -530,7 +643,7 @@ export async function handleSchBatchApply(
                 y: Number(safeReadState(t, 'Y') ?? 0),
               }));
 
-            if (remaining.length > 0 || delRes === false) {
+            if (remaining.length > 0 || !delOutcome.ok) {
               if (neutralizeTextOnFailure && typeof eda.sch_PrimitiveText?.modify === 'function') {
                 const stillStuck: typeof remaining = [];
                 for (const rem of remaining) {
@@ -570,16 +683,24 @@ export async function handleSchBatchApply(
                 throw err;
               }
             }
-          } else if (delRes === false) {
-            throw new Error(`sch delete(${op.kind}) returned false for ids=${op.ids.join(',')}`);
+          } else if (!delOutcome.ok) {
+            throw new Error(
+              `sch delete(${op.kind}) failed for ids=${op.ids.join(',')}: ${delOutcome.lastError ?? 'returned false'}`,
+            );
           }
 
           if (op.kind in expectedDelta) {
             expectedDelta[op.kind] -= actuallyDeletedCount;
           }
+          if (!neutralizedThisOp) {
+            trackDeleted(op.kind, op.ids);
+          }
+
+          mutatingOpLabels.set(item.index, `delete_primitives(${op.kind}:${op.ids.join(',')})`);
 
           if (capturedItems.length > 0 && !neutralizedThisOp) {
             rollbackStack.push({
+              opIndex: item.index,
               label: `restore ${op.kind} (${capturedItems.length})`,
               targetIds: capturedItems.map((c) => c.oldId),
               undo: async () => {
@@ -595,13 +716,19 @@ export async function handleSchBatchApply(
                       );
                     }
                   } else if (op.kind === 'netflag' && eda.sch_PrimitiveNetFlag?.create) {
-                    const idStr = String(safeReadState(itemRaw, 'Identification') ?? 'Power');
-                    const net = String(safeReadState(itemRaw, 'Net') ?? '');
+                    const idStr = String(
+                      safeReadState(itemRaw, 'Identification') ??
+                        safeReadState(itemRaw, 'Name') ??
+                        'Power',
+                    );
+                    const net = String(
+                      safeReadState(itemRaw, 'Net') ?? safeReadState(itemRaw, 'Name') ?? '',
+                    );
                     const x = Number(safeReadState(itemRaw, 'X') ?? 0);
                     const y = Number(safeReadState(itemRaw, 'Y') ?? 0);
                     const rot = safeReadState(itemRaw, 'Rotation');
                     recreated = await eda.sch_PrimitiveNetFlag.create(
-                      /gnd|ground/i.test(idStr) ? 'Ground' : 'Power',
+                      /gnd|ground/i.test(idStr) || /gnd/i.test(net) ? 'Ground' : 'Power',
                       net,
                       x,
                       y,
@@ -609,7 +736,9 @@ export async function handleSchBatchApply(
                     );
                   } else if (op.kind === 'netport' && eda.sch_PrimitiveNetPort?.create) {
                     const pType = String(safeReadState(itemRaw, 'Type') ?? 'BI');
-                    const net = String(safeReadState(itemRaw, 'Net') ?? '');
+                    const net = String(
+                      safeReadState(itemRaw, 'Net') ?? safeReadState(itemRaw, 'Name') ?? '',
+                    );
                     const x = Number(safeReadState(itemRaw, 'X') ?? 0);
                     const y = Number(safeReadState(itemRaw, 'Y') ?? 0);
                     const rot = safeReadState(itemRaw, 'Rotation');
@@ -728,10 +857,13 @@ export async function handleSchBatchApply(
           if (modRes === false) {
             throw new Error(`sch_PrimitiveComponent.modify returned false for ${targetId}`);
           }
+          hadMoveComponent = true;
+          mutatingOpLabels.set(item.index, `move_component(${op.ref ?? targetId})`);
 
           if (Object.keys(prevProps).length > 0) {
             const savedId = targetId;
             rollbackStack.push({
+              opIndex: item.index,
               label: `revert move_component ${savedId}`,
               targetIds: [savedId],
               undo: async () => {
@@ -766,8 +898,11 @@ export async function handleSchBatchApply(
           }
           expectedDelta.wire += 1;
           const createdId = extractPrimitiveId(created);
+          trackCreated('wire', createdId);
+          mutatingOpLabels.set(item.index, `add_wire(${createdId ?? op.net ?? 'unnamed'})`);
           if (createdId && wireApi.delete) {
             rollbackStack.push({
+              opIndex: item.index,
               label: `delete created wire ${createdId}`,
               targetIds: [createdId],
               undo: async () => {
@@ -803,9 +938,12 @@ export async function handleSchBatchApply(
           }
           expectedDelta.netflag += 1;
           const createdId = extractPrimitiveId(created);
+          trackCreated('netflag', createdId);
+          mutatingOpLabels.set(item.index, `add_netflag(${createdId ?? op.net})`);
           const delFn = flagApi.delete ?? eda.sch_PrimitiveComponent?.delete;
           if (createdId && delFn) {
             rollbackStack.push({
+              opIndex: item.index,
               label: `delete created netflag ${createdId}`,
               targetIds: [createdId],
               undo: async () => {
@@ -836,9 +974,12 @@ export async function handleSchBatchApply(
           }
           expectedDelta.netport += 1;
           const createdId = extractPrimitiveId(created);
+          trackCreated('netport', createdId);
+          mutatingOpLabels.set(item.index, `add_netport(${createdId ?? op.net})`);
           const delFn = portApi.delete ?? eda.sch_PrimitiveComponent?.delete;
           if (createdId && delFn) {
             rollbackStack.push({
+              opIndex: item.index,
               label: `delete created netport ${createdId}`,
               targetIds: [createdId],
               undo: async () => {
@@ -877,12 +1018,15 @@ export async function handleSchBatchApply(
           }
           expectedDelta.rectangle += 1;
           const createdId = extractPrimitiveId(created);
+          trackCreated('rectangle', createdId);
+          mutatingOpLabels.set(item.index, `add_rectangle(${createdId ?? 'rect'})`);
           if (createdId && rectApi.delete) {
             rollbackStack.push({
+              opIndex: item.index,
               label: `delete created rectangle ${createdId}`,
               targetIds: [createdId],
               undo: async () => {
-                await rectApi.delete!(createdId);
+                await invokePrimitiveDelete(rectApi.delete!, [createdId], new Map());
               },
             });
           }
@@ -908,8 +1052,11 @@ export async function handleSchBatchApply(
           }
           expectedDelta.text += 1;
           const createdId = extractPrimitiveId(created);
+          trackCreated('text', createdId);
+          mutatingOpLabels.set(item.index, `add_text(${createdId ?? op.text})`);
           if (createdId && textApi.delete) {
             rollbackStack.push({
+              opIndex: item.index,
               label: `delete created text ${createdId}`,
               targetIds: [createdId],
               undo: async () => {
@@ -966,9 +1113,11 @@ export async function handleSchBatchApply(
           if (modRes === false) {
             throw new Error(`sch_PrimitiveText.modify returned false for ${op.id}`);
           }
+          mutatingOpLabels.set(item.index, `modify_text(${op.id})`);
           if (Object.keys(prevProps).length > 0) {
             const savedId = op.id;
             rollbackStack.push({
+              opIndex: item.index,
               label: `revert modify_text ${savedId}`,
               targetIds: [savedId],
               undo: async () => {
@@ -995,8 +1144,11 @@ export async function handleSchBatchApply(
           const created = await jApi.create(op.x, op.y);
           expectedDelta.junction += 1;
           const createdId = extractPrimitiveId(created);
+          trackCreated('junction', createdId);
+          mutatingOpLabels.set(item.index, `add_junction(${createdId ?? 'j'})`);
           if (createdId && jApi.delete) {
             rollbackStack.push({
+              opIndex: item.index,
               label: `delete created junction ${createdId}`,
               targetIds: [createdId],
               undo: async () => {
@@ -1023,8 +1175,11 @@ export async function handleSchBatchApply(
           const created = await ncApi.create(op.x, op.y);
           expectedDelta.noconnect += 1;
           const createdId = extractPrimitiveId(created);
+          trackCreated('noconnect', createdId);
+          mutatingOpLabels.set(item.index, `add_noconnect(${createdId ?? 'nc'})`);
           if (createdId && ncApi.delete) {
             rollbackStack.push({
+              opIndex: item.index,
               label: `delete created noconnect ${createdId}`,
               targetIds: [createdId],
               undo: async () => {
@@ -1085,21 +1240,36 @@ export async function handleSchBatchApply(
 
   let rolledBackCount = 0;
   const rollbackErrors: string[] = [];
-  if (failedAtIndex !== undefined && rollbackOnError && rollbackStack.length > 0) {
+  const rolledBackOpIndices = new Set<number>();
+  if (failedAtIndex !== undefined && rollbackOnError) {
     for (let i = rollbackStack.length - 1; i >= 0; i--) {
       const entry = rollbackStack[i];
       try {
         await entry.undo();
         rolledBackCount++;
+        rolledBackOpIndices.add(entry.opIndex);
       } catch (err) {
         rollbackErrors.push(
           `${entry.label}: ${err instanceof Error ? err.message : String(err)}`,
         );
-        if (entry.targetIds) rollbackIncomplete.push(...entry.targetIds);
+        if (entry.targetIds && entry.targetIds.length > 0) {
+          rollbackIncomplete.push(...entry.targetIds);
+        } else {
+          rollbackIncomplete.push(entry.label);
+        }
       }
     }
     for (const r of results) {
-      if (r.status === 'ok' || r.status === 'neutralized') r.status = 'rolled_back';
+      if (r.status === 'ok' || r.status === 'neutralized') {
+        if (rolledBackOpIndices.has(r.index)) {
+          r.status = 'rolled_back';
+        } else if (mutatingOpLabels.has(r.index)) {
+          const label = mutatingOpLabels.get(r.index)!;
+          if (!rollbackIncomplete.includes(label)) {
+            rollbackIncomplete.push(label);
+          }
+        }
+      }
     }
   }
 
@@ -1107,27 +1277,65 @@ export async function handleSchBatchApply(
   const failedCount = results.filter((r) => r.status === 'failed').length;
   let batchOk = failedCount === 0;
 
-  // Built-in readback delta verification (catches silent native no-ops)
+  // Built-in ID-level + delta readback verification (catches silent native no-ops while tolerating EasyEDA move_component stub wire cleanup)
   let readbackDelta: SchReadbackDeltaCheck | undefined;
   if (batchOk && beforeCounts) {
-    const afterCounts = await readKindCounts(eda);
+    const afterCounts: Record<string, number> = {};
     const actualDelta: Record<string, number> = {};
     const mismatches: SchReadbackDeltaCheck['mismatches'] = [];
-    for (const kind of Object.keys(expectedDelta)) {
+    const missingCreatedIds: string[] = [];
+    const lingeringDeletedIds: string[] = [];
+    const warnings: string[] = [];
+
+    for (const kind of Object.keys(expectedDelta) as SchPrimitiveKind[]) {
+      const list = await readAllForKind(eda, kind);
+      afterCounts[kind] = list ? list.length : -1;
+
+      if (list) {
+        const liveIds = new Set(list.map(extractPrimitiveId).filter(Boolean) as string[]);
+        for (const cid of createdIdsByKind[kind] ?? []) {
+          if (!liveIds.has(cid)) missingCreatedIds.push(`${kind}:${cid}`);
+        }
+        for (const did of deletedIdsByKind[kind] ?? []) {
+          if (liveIds.has(did)) lingeringDeletedIds.push(`${kind}:${did}`);
+        }
+      }
+
       if (beforeCounts[kind] < 0 || afterCounts[kind] < 0) continue;
       const actual = afterCounts[kind] - beforeCounts[kind];
       actualDelta[kind] = actual;
       if (actual !== expectedDelta[kind]) {
-        mismatches.push({ kind, expected: expectedDelta[kind], actual });
+        const isMoveStubCleanup =
+          kind === 'wire' &&
+          hadMoveComponent &&
+          actual < expectedDelta[kind] &&
+          missingCreatedIds.length === 0 &&
+          lingeringDeletedIds.length === 0;
+        if (isMoveStubCleanup) {
+          warnings.push(
+            `wire net delta=${actual} vs expected=${expectedDelta[kind]} after move_component (EasyEDA auto-cleaned ${expectedDelta[kind] - actual} zero-length stub wire(s); all created/deleted IDs verified)`,
+          );
+        } else {
+          mismatches.push({ kind, expected: expectedDelta[kind], actual });
+        }
       }
     }
+
+    const deltaOk =
+      mismatches.length === 0 &&
+      missingCreatedIds.length === 0 &&
+      lingeringDeletedIds.length === 0;
+
     readbackDelta = {
-      ok: mismatches.length === 0,
+      ok: deltaOk,
       before: beforeCounts,
       after: afterCounts,
       expectedDelta,
       actualDelta,
       mismatches,
+      ...(missingCreatedIds.length > 0 ? { missingCreatedIds } : {}),
+      ...(lingeringDeletedIds.length > 0 ? { lingeringDeletedIds } : {}),
+      ...(warnings.length > 0 ? { warnings } : {}),
     };
     if (!readbackDelta.ok) {
       batchOk = false;
