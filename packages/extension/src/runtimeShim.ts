@@ -147,14 +147,18 @@ export function resolveEdaRuntime(explicitEda?: EdaRuntime): EdaRuntime {
       ? {
           ...(netFlagObj ?? {}),
           create: (...args) => schComp.createNetFlag!(...args),
-          delete: netFlagObj?.delete ?? schComp.delete,
+          delete: netFlagObj?.delete
+            ? netFlagObj.delete.bind(netFlagObj)
+            : schComp.delete?.bind(schComp),
         }
       : netFlagObj,
     sch_PrimitiveNetPort: schComp?.createNetPort
       ? {
           ...(netPortObj ?? {}),
           create: (...args) => schComp.createNetPort!(...args),
-          delete: netPortObj?.delete ?? schComp.delete,
+          delete: netPortObj?.delete
+            ? netPortObj.delete.bind(netPortObj)
+            : schComp.delete?.bind(schComp),
         }
       : netPortObj,
     sch_PrimitiveText: pickObj(roots, 'sch_PrimitiveText', 'SCH_PrimitiveText'),

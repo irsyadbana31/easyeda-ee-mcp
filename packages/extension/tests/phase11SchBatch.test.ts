@@ -542,10 +542,14 @@ describe('Phase 11: Atomic Schematic Batch Engine & Typed Live Snapshot', () => 
     expect(res.readbackDelta?.warnings?.[0]).toMatch(/auto-cleaned 1 zero-length stub/);
   });
 
-  it('Phase 11.2 Defect 2 regression: falls back to single-string delete when SCH_PrimitiveRectangle.delete rejects array input', async () => {
+  it('Phase 11.2 Defect 2 regression: preserves this=api binding and falls back to single-string delete on SCH_PrimitiveRectangle.delete', async () => {
     const { eda, state } = createMockSchEda();
     const origDel = eda.sch_PrimitiveRectangle!.delete!;
-    eda.sch_PrimitiveRectangle!.delete = async (ids) => {
+    const rectApi = eda.sch_PrimitiveRectangle!;
+    rectApi.delete = async function (this: unknown, ids: string | string[]) {
+      if (this !== rectApi) {
+        throw new Error('DETACHED_RECEIVER: this !== sch_PrimitiveRectangle');
+      }
       if (Array.isArray(ids)) {
         throw new Error('错误：删除操作无法正确执行，可能是图元的 ID 不正确或数据格式错误。');
       }

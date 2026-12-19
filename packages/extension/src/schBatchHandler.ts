@@ -103,40 +103,54 @@ async function readAllForKind(
 }
 
 /**
- * Invoke native EasyEDA delete with multi-form fallback:
- * 1) api.delete(ids[]) (batch array)
- * 2) per-item api.delete(id) (single string — required by SCH_PrimitiveRectangle on 4.1.128)
- * 3) per-item api.delete(rawObject) (primitive instance fallback)
+ * Invoke native EasyEDA delete preserving `this = api` receiver binding (critical on 4.1.128
+ * where detached `delFn(ids)` breaks `SCH_PrimitiveRectangle.delete`) with multi-form fallback:
+ * 1) api.delete(ids[])
+ * 2) per-item api.delete(id)
+ * 3) per-item api.delete(rawObject)
+ * 4) api.delete(rawObjects[])
+ * 5) per-item rawObject.delete()
  */
 async function invokePrimitiveDelete(
-  delFn: (ids: string | string[]) => Promise<unknown>,
+  api: { delete?(ids: string | string[]): Promise<unknown> },
   ids: string[],
   capturedById: Map<string, unknown>,
 ): Promise<{ ok: boolean; lastError?: string }> {
+  if (typeof api.delete !== 'function') {
+    return { ok: false, lastError: 'delete method unavailable' };
+  }
   let lastError: string | undefined;
   try {
-    const batchRes = await delFn(ids);
+    const batchRes = await api.delete(ids);
     if (batchRes !== false) return { ok: true };
     lastError = 'delete(ids[]) returned false';
   } catch (err) {
     lastError = err instanceof Error ? err.message : String(err);
   }
 
-  // Fallback 2: per-item single string id
+  // Fallback 2 & 3: per-item single string id, then raw primitive object, then rawObj.delete()
   let allSingleOk = true;
   for (const id of ids) {
     let itemOk = false;
     try {
-      const singleRes = await delFn(id);
+      const singleRes = await api.delete(id);
       if (singleRes !== false) itemOk = true;
     } catch (err) {
       lastError = err instanceof Error ? err.message : String(err);
     }
-    if (!itemOk && capturedById.has(id)) {
-      // Fallback 3: pass captured primitive object directly
+    const rawObj = capturedById.get(id);
+    if (!itemOk && rawObj !== undefined) {
       try {
-        const rawRes = await delFn(capturedById.get(id) as unknown as string);
+        const rawRes = await api.delete(rawObj as unknown as string);
         if (rawRes !== false) itemOk = true;
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : String(err);
+      }
+    }
+    if (!itemOk && rawObj && typeof (rawObj as { delete?: () => Promise<unknown> }).delete === 'function') {
+      try {
+        const instRes = await (rawObj as { delete: () => Promise<unknown> }).delete();
+        if (instRes !== false) itemOk = true;
       } catch (err) {
         lastError = err instanceof Error ? err.message : String(err);
       }
@@ -146,8 +160,23 @@ async function invokePrimitiveDelete(
       break;
     }
   }
+  if (allSingleOk) return { ok: true };
 
-  return allSingleOk ? { ok: true } : { ok: false, lastError };
+  // Fallback 4: array of raw primitive objects
+  const rawList = ids
+    .map((id) => capturedById.get(id))
+    .filter((obj): obj is NonNullable<typeof obj> => obj !== undefined);
+  if (rawList.length === ids.length && rawList.length > 0) {
+    try {
+      const arrRawRes = await api.delete(rawList as unknown as string[]);
+      if (arrRawRes !== false) return { ok: true };
+      lastError = 'delete(rawObjects[]) returned false';
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  return { ok: false, lastError };
 }
 
 async function readKindCounts(eda: EdaRuntime): Promise<Record<string, number>> {
@@ -605,8 +634,7 @@ export async function handleSchBatchApply(
       switch (op.op) {
         case 'delete_primitives': {
           const api = getPrimitiveApi(eda, op.kind);
-          const delFn = api?.delete;
-          if (typeof delFn !== 'function') {
+          if (typeof api?.delete !== 'function') {
             throw new Error(`EasyEDA sch delete API unavailable for kind "${op.kind}"`);
           }
 
@@ -624,7 +652,7 @@ export async function handleSchBatchApply(
             }
           }
 
-          const delOutcome = await invokePrimitiveDelete(delFn, op.ids, capturedById);
+          const delOutcome = await invokePrimitiveDelete(api, op.ids, capturedById);
           let actuallyDeletedCount = capturedItems.length > 0 ? capturedItems.length : op.ids.length;
           let neutralizedThisOp = false;
 
@@ -940,14 +968,15 @@ export async function handleSchBatchApply(
           const createdId = extractPrimitiveId(created);
           trackCreated('netflag', createdId);
           mutatingOpLabels.set(item.index, `add_netflag(${createdId ?? op.net})`);
-          const delFn = flagApi.delete ?? eda.sch_PrimitiveComponent?.delete;
-          if (createdId && delFn) {
+          const delOwner =
+            typeof flagApi.delete === 'function' ? flagApi : eda.sch_PrimitiveComponent;
+          if (createdId && typeof delOwner?.delete === 'function') {
             rollbackStack.push({
               opIndex: item.index,
               label: `delete created netflag ${createdId}`,
               targetIds: [createdId],
               undo: async () => {
-                await delFn(createdId);
+                await delOwner.delete!(createdId);
               },
             });
           }
@@ -976,14 +1005,15 @@ export async function handleSchBatchApply(
           const createdId = extractPrimitiveId(created);
           trackCreated('netport', createdId);
           mutatingOpLabels.set(item.index, `add_netport(${createdId ?? op.net})`);
-          const delFn = portApi.delete ?? eda.sch_PrimitiveComponent?.delete;
-          if (createdId && delFn) {
+          const delOwner =
+            typeof portApi.delete === 'function' ? portApi : eda.sch_PrimitiveComponent;
+          if (createdId && typeof delOwner?.delete === 'function') {
             rollbackStack.push({
               opIndex: item.index,
               label: `delete created netport ${createdId}`,
               targetIds: [createdId],
               undo: async () => {
-                await delFn(createdId);
+                await delOwner.delete!(createdId);
               },
             });
           }
@@ -1026,7 +1056,7 @@ export async function handleSchBatchApply(
               label: `delete created rectangle ${createdId}`,
               targetIds: [createdId],
               undo: async () => {
-                await invokePrimitiveDelete(rectApi.delete!, [createdId], new Map());
+                await invokePrimitiveDelete(rectApi, [createdId], new Map());
               },
             });
           }
