@@ -655,10 +655,15 @@ export function auditLivePcb(
   const cutouts = loops.length > 1 ? loops.slice(1) : [];
   const arcOutlineCount = outlineSegments.filter((s) => s.kind === 'arc').length;
 
-  let outlineStatus: 'ok' | 'outline_unavailable' | 'open_outline_bbox_fallback' = 'outline_unavailable';
+  let outlineStatus: 'ok' | 'outline_unavailable' | 'open_outline_bbox_fallback' | 'coordinate_frame_mismatch' = 'outline_unavailable';
   let outlineBBoxMil: PcbBBox2D | undefined = snapshot.outlineBoundsMil;
   let notches: PcbOutlineNotch[] = [];
-  const padsOutsideOutline: PcbPadOutsideOutline[] = [];
+  let padsOutsideOutline: PcbPadOutsideOutline[] = [];
+  let rawPadsOutsideCount: number | undefined;
+  const padBBoxMil: PcbBBox2D | undefined =
+    preparedPads.length > 0
+      ? bboxFromPoints(preparedPads.map((pp) => ({ x: pp.pad.xMil, y: pp.pad.yMil })))
+      : undefined;
 
   if (outerLoop) {
     outlineStatus = 'ok';
@@ -702,7 +707,28 @@ export function auditLivePcb(
     }
   }
 
-  if (padsOutsideOutline.length > 0) {
+  const frameMismatchDetected = Boolean(
+    outlineBBoxMil &&
+      padBBoxMil &&
+      preparedPads.length >= 2 &&
+      padsOutsideOutline.length === preparedPads.length &&
+      !bboxesOverlap(outlineBBoxMil, padBBoxMil, 0),
+  );
+
+  if (frameMismatchDetected && outlineBBoxMil && padBBoxMil) {
+    rawPadsOutsideCount = padsOutsideOutline.length;
+    padsOutsideOutline = [];
+    outlineStatus = 'coordinate_frame_mismatch';
+    const oMm = bboxToMm(outlineBBoxMil);
+    const pMm = bboxToMm(padBBoxMil);
+    const dxMm = r3(((oMm.minX + oMm.maxX) - (pMm.minX + pMm.maxX)) / 2);
+    const dyMm = r3(((oMm.minY + oMm.maxY) - (pMm.minY + pMm.maxY)) / 2);
+    diagnostics.push({
+      code: 'PCB_COORDINATE_FRAME_MISMATCH',
+      severity: 'error',
+      message: `coordinate_frame_mismatch: 100% of pads (${rawPadsOutsideCount}/${preparedPads.length}) lie outside outline and bounding boxes do not intersect (outline=[x:${oMm.minX}..${oMm.maxX}, y:${oMm.minY}..${oMm.maxY}] mm, pads=[x:${pMm.minX}..${pMm.maxX}, y:${pMm.minY}..${pMm.maxY}] mm, centerOffset=[${dxMm}, ${dyMm}] mm). Suppressed false PCB_PAD_OUTSIDE_OUTLINE flood.`,
+    });
+  } else if (padsOutsideOutline.length > 0) {
     diagnostics.push({
       code: 'PCB_PAD_OUTSIDE_OUTLINE',
       severity: 'error',
@@ -1227,6 +1253,7 @@ export function auditLivePcb(
       notchCount: notches.length,
       notches,
       padsOutsideOutline,
+      ...(rawPadsOutsideCount !== undefined ? { rawPadsOutsideCount } : {}),
     },
     keepoutCopper: {
       status: keepoutStatus,
@@ -1246,6 +1273,21 @@ export function auditLivePcb(
       apiProbes: snapshot.rawDiagnostics?.apiProbes ?? {},
       warnings: snapshot.warnings ?? [],
       notes: snapshot.rawDiagnostics?.notes ?? [],
+      frameDiagnostics: {
+        coordinateFrame: 'y_up_mil',
+        ...(snapshot.rawDiagnostics?.frameDiagnostics?.padBBoxMil ?? padBBoxMil
+          ? { padBBoxMil: snapshot.rawDiagnostics?.frameDiagnostics?.padBBoxMil ?? padBBoxMil }
+          : {}),
+        ...(snapshot.rawDiagnostics?.frameDiagnostics?.outlineBBoxMil ?? outlineBBoxMil
+          ? { outlineBBoxMil: snapshot.rawDiagnostics?.frameDiagnostics?.outlineBBoxMil ?? outlineBBoxMil }
+          : {}),
+        ...(snapshot.rawDiagnostics?.frameDiagnostics?.outlineRawRectsExpanded !== undefined
+          ? { outlineRawRectsExpanded: snapshot.rawDiagnostics.frameDiagnostics.outlineRawRectsExpanded }
+          : {}),
+        ...(snapshot.rawDiagnostics?.frameDiagnostics?.outlineSourceKinds
+          ? { outlineSourceKinds: snapshot.rawDiagnostics.frameDiagnostics.outlineSourceKinds }
+          : {}),
+      },
     },
   };
 }

@@ -285,3 +285,217 @@ describe('Phase 13.1 — Arc-aware live PCB geometry & ee_audit_live_pcb', () =>
     expect(report.outline.notchCount).toBe(0);
   });
 });
+
+describe('Phase 13.1.1 — EasyEDA Pro Y-UP R-rect outline & coordinate_frame_mismatch regressions', () => {
+  it('1. Board B fixture: R rectangle top-left (0, 58 mm) decodes to y=0..58 mm with 0/4 pads outside', async () => {
+    const eda: EdaRuntime = {
+      dmt_SelectControl: { getCurrentDocumentInfo: async () => ({ documentType: 3, uuid: 'pcb-b-rect' }) },
+      pcb_PrimitivePolyline: {
+        getAll: async () => [
+          {
+            getState_Layer: () => 11,
+            // EasyEDA Pro IPCB_Polygon instance with getSource() method: ['R', x, y(top-left), w, h, rot, cornerRadius]
+            getState_Polygon: () => ({
+              getSource: () => ['R', 0, 58 * MM, 88 * MM, 58 * MM, 0, 0],
+            }),
+          },
+        ],
+      },
+      pcb_PrimitiveComponent: {
+        getAll: async () => [
+          { getState_PrimitiveId: () => 'c1', getState_Designator: () => 'U4', getState_Layer: () => 1 },
+        ],
+      },
+      pcb_PrimitivePad: {
+        getAll: async () => [
+          { getState_PrimitiveId: () => 'p1', getState_ComponentPrimitiveId: () => 'c1', getState_PadNumber: () => '1', getState_Layer: () => 1, getState_X: () => 10 * MM, getState_Y: () => 3.5 * MM, getState_Pad: () => ['RECT', 40, 40] },
+          { getState_PrimitiveId: () => 'p2', getState_ComponentPrimitiveId: () => 'c1', getState_PadNumber: () => '2', getState_Layer: () => 1, getState_X: () => 80 * MM, getState_Y: () => 55 * MM, getState_Pad: () => ['RECT', 40, 40] },
+          { getState_PrimitiveId: () => 'p3', getState_ComponentPrimitiveId: () => 'c1', getState_PadNumber: () => '3', getState_Layer: () => 1, getState_X: () => 44 * MM, getState_Y: () => 29 * MM, getState_Pad: () => ['RECT', 40, 40] },
+          { getState_PrimitiveId: () => 'p4', getState_ComponentPrimitiveId: () => 'c1', getState_PadNumber: () => '4', getState_Layer: () => 1, getState_X: () => 70 * MM, getState_Y: () => 12 * MM, getState_Pad: () => ['RECT', 40, 40] },
+        ],
+      },
+      pcb_PrimitiveString: { getAll: async () => [] },
+      pcb_PrimitiveLine: { getAll: async () => [] },
+      pcb_PrimitivePour: { getAll: async () => [] },
+      pcb_PrimitiveFill: {
+        getAll: async () => [
+          {
+            getState_PrimitiveId: () => 'f1',
+            getState_Layer: () => 1,
+            getState_Polygon: () => ({ getSource: () => ['R', 5 * MM, 50 * MM, 10 * MM, 10 * MM, 0, 0] }),
+          },
+        ],
+      },
+    };
+
+    const geom = (await handleBridgeRequest(eda, 'pcb.read_geometry')) as PcbLiveGeometrySnapshot;
+    const report = auditLivePcb(geom);
+
+    expect(report.outline.status).toBe('ok');
+    expect(report.outline.bboxMm?.minX).toBeCloseTo(0, 2);
+    expect(report.outline.bboxMm?.maxX).toBeCloseTo(88, 2);
+    expect(report.outline.bboxMm?.minY).toBeCloseTo(0, 2);
+    expect(report.outline.bboxMm?.maxY).toBeCloseTo(58, 2);
+    expect(report.outline.padsOutsideOutline).toHaveLength(0);
+    expect(report.summary.padsOutsideOutlineCount).toBe(0);
+    expect(report.rawDiagnostics.frameDiagnostics?.outlineRawRectsExpanded).toBe(1);
+    expect(report.rawDiagnostics.frameDiagnostics?.outlineSourceKinds?.polyline_R).toBe(1);
+    // Verify fill R-rect also decoded in Y-UP: y=40..50 mm
+    const fillYs = geom.fills![0].polygon.map((p) => p.yMil / MM);
+    expect(Math.min(...fillYs)).toBeCloseTo(40, 2);
+    expect(Math.max(...fillYs)).toBeCloseTo(50, 2);
+  });
+
+  it('2. Board B rounded R-rectangle decodes to y=0..58 mm with 4 arcs and 0 false notches', async () => {
+    const eda: EdaRuntime = {
+      dmt_SelectControl: { getCurrentDocumentInfo: async () => ({ documentType: 3, uuid: 'pcb-b-rr' }) },
+      pcb_PrimitivePolyline: {
+        getAll: async () => [
+          {
+            getState_Layer: () => 11,
+            getState_Source: () => ['R', 0, 58 * MM, 88 * MM, 58 * MM, 0, 2 * MM],
+          },
+        ],
+      },
+      pcb_PrimitivePad: { getAll: async () => [] },
+      pcb_PrimitiveString: { getAll: async () => [] },
+      pcb_PrimitiveLine: { getAll: async () => [] },
+      pcb_PrimitivePour: { getAll: async () => [] },
+    };
+
+    const geom = (await handleBridgeRequest(eda, 'pcb.read_geometry')) as PcbLiveGeometrySnapshot;
+    const report = auditLivePcb(geom);
+
+    expect(report.outline.status).toBe('ok');
+    expect(report.outline.arcSegmentCount).toBe(4);
+    expect(report.outline.notchCount).toBe(0);
+    expect(report.outline.bboxMm?.minY).toBeCloseTo(0, 2);
+    expect(report.outline.bboxMm?.maxY).toBeCloseTo(58, 2);
+  });
+
+  it('3. Board A control fixture: 58x38 mm with concave notch (x=4.711..18.911, y=31.762..38)', async () => {
+    const lines = [
+      [0, 0, 58, 0],
+      [58, 0, 58, 38],
+      [58, 38, 18.911, 38],
+      [18.911, 38, 18.911, 31.762],
+      [18.911, 31.762, 4.711, 31.762],
+      [4.711, 31.762, 4.711, 38],
+      [4.711, 38, 0, 38],
+      [0, 38, 0, 0],
+    ].map(([x1, y1, x2, y2]) => ({
+      getState_Layer: () => 11,
+      getState_StartX: () => x1 * MM,
+      getState_StartY: () => y1 * MM,
+      getState_EndX: () => x2 * MM,
+      getState_EndY: () => y2 * MM,
+    }));
+
+    const eda: EdaRuntime = {
+      dmt_SelectControl: { getCurrentDocumentInfo: async () => ({ documentType: 3, uuid: 'pcb-a' }) },
+      pcb_PrimitiveLine: { getAll: async () => lines },
+      pcb_PrimitivePad: {
+        getAll: async () => [
+          { getState_PrimitiveId: () => 'p1', getState_Designator: () => 'U1', getState_PadNumber: () => '1', getState_Layer: () => 1, getState_X: () => 30 * MM, getState_Y: () => 20 * MM, getState_Pad: () => ['RECT', 40, 40] },
+          { getState_PrimitiveId: () => 'p2', getState_Designator: () => 'R1', getState_PadNumber: () => '1', getState_Layer: () => 1, getState_X: () => 10 * MM, getState_Y: () => 10 * MM, getState_Pad: () => ['RECT', 40, 40] },
+        ],
+      },
+      pcb_PrimitiveString: { getAll: async () => [] },
+      pcb_PrimitivePour: { getAll: async () => [] },
+    };
+
+    const geom = (await handleBridgeRequest(eda, 'pcb.read_geometry')) as PcbLiveGeometrySnapshot;
+    const report = auditLivePcb(geom);
+
+    expect(report.outline.status).toBe('ok');
+    expect(report.outline.bboxMm?.minX).toBeCloseTo(0, 2);
+    expect(report.outline.bboxMm?.minY).toBeCloseTo(0, 2);
+    expect(report.outline.widthMm).toBeCloseTo(58, 2);
+    expect(report.outline.heightMm).toBeCloseTo(38, 2);
+    expect(report.outline.notchCount).toBe(1);
+    expect(report.outline.notches[0].bboxMm.minX).toBeCloseTo(4.711, 2);
+    expect(report.outline.notches[0].bboxMm.maxX).toBeCloseTo(18.911, 2);
+    expect(report.outline.notches[0].bboxMm.minY).toBeCloseTo(31.762, 2);
+    expect(report.outline.padsOutsideOutline).toHaveLength(0);
+  });
+
+  it('4. genuine single pad outside outline still emits exactly 1 PCB_PAD_OUTSIDE_OUTLINE', () => {
+    const snap: PcbLiveGeometrySnapshot = {
+      pads: [
+        { componentRef: 'U1', padNumber: '1', layer: 'top', xMil: 10 * MM, yMil: 10 * MM, widthMil: 40, heightMil: 40, rotationDeg: 0, shape: 'rect' },
+        { componentRef: 'BAD', padNumber: '1', layer: 'top', xMil: 65 * MM, yMil: 10 * MM, widthMil: 40, heightMil: 40, rotationDeg: 0, shape: 'rect' },
+      ],
+      silkTexts: [],
+      outlineSegments: [
+        { kind: 'line', layer: 11, x1Mil: 0, y1Mil: 0, x2Mil: 50 * MM, y2Mil: 0 },
+        { kind: 'line', layer: 11, x1Mil: 50 * MM, y1Mil: 0, x2Mil: 50 * MM, y2Mil: 30 * MM },
+        { kind: 'line', layer: 11, x1Mil: 50 * MM, y1Mil: 30 * MM, x2Mil: 0, y2Mil: 30 * MM },
+        { kind: 'line', layer: 11, x1Mil: 0, y1Mil: 30 * MM, x2Mil: 0, y2Mil: 0 },
+      ],
+      counts: { components: 2, pads: 2, silkTexts: 0, freeSilkTexts: 0, designatorSilkTexts: 0 },
+      warnings: [],
+    };
+    const report = auditLivePcb(snap);
+    expect(report.outline.status).toBe('ok');
+    expect(report.summary.padsOutsideOutlineCount).toBe(1);
+    expect(report.outline.padsOutsideOutline[0].componentRef).toBe('BAD');
+    expect(report.diagnostics.some((d) => d.code === 'PCB_PAD_OUTSIDE_OUTLINE')).toBe(true);
+    expect(report.diagnostics.some((d) => d.code === 'PCB_COORDINATE_FRAME_MISMATCH')).toBe(false);
+  });
+
+  it('5. pad inside inner cutout loop is reported as outside', () => {
+    const snap: PcbLiveGeometrySnapshot = {
+      pads: [
+        { componentRef: 'U1', padNumber: '1', layer: 'top', xMil: 5 * MM, yMil: 5 * MM, widthMil: 30, heightMil: 30, rotationDeg: 0, shape: 'rect' },
+        { componentRef: 'HOLEPAD', padNumber: '1', layer: 'top', xMil: 25 * MM, yMil: 15 * MM, widthMil: 30, heightMil: 30, rotationDeg: 0, shape: 'rect' },
+      ],
+      silkTexts: [],
+      outlineSegments: [
+        // Outer 50x30 mm
+        { kind: 'line', layer: 11, x1Mil: 0, y1Mil: 0, x2Mil: 50 * MM, y2Mil: 0 },
+        { kind: 'line', layer: 11, x1Mil: 50 * MM, y1Mil: 0, x2Mil: 50 * MM, y2Mil: 30 * MM },
+        { kind: 'line', layer: 11, x1Mil: 50 * MM, y1Mil: 30 * MM, x2Mil: 0, y2Mil: 30 * MM },
+        { kind: 'line', layer: 11, x1Mil: 0, y1Mil: 30 * MM, x2Mil: 0, y2Mil: 0 },
+        // Inner cutout 20..30 x 10..20 mm
+        { kind: 'line', layer: 11, x1Mil: 20 * MM, y1Mil: 10 * MM, x2Mil: 30 * MM, y2Mil: 10 * MM },
+        { kind: 'line', layer: 11, x1Mil: 30 * MM, y1Mil: 10 * MM, x2Mil: 30 * MM, y2Mil: 20 * MM },
+        { kind: 'line', layer: 11, x1Mil: 30 * MM, y1Mil: 20 * MM, x2Mil: 20 * MM, y2Mil: 20 * MM },
+        { kind: 'line', layer: 11, x1Mil: 20 * MM, y1Mil: 20 * MM, x2Mil: 20 * MM, y2Mil: 10 * MM },
+      ],
+      counts: { components: 2, pads: 2, silkTexts: 0, freeSilkTexts: 0, designatorSilkTexts: 0 },
+      warnings: [],
+    };
+    const report = auditLivePcb(snap);
+    expect(report.outline.notchCount).toBe(1);
+    expect(report.outline.notches[0].source).toBe('inner_cutout');
+    expect(report.outline.padsOutsideOutline.map((p) => p.componentRef)).toEqual(['HOLEPAD']);
+  });
+
+  it('6. disjoint total frame mismatch emits single PCB_COORDINATE_FRAME_MISMATCH instead of false pad flood', () => {
+    const snap: PcbLiveGeometrySnapshot = {
+      pads: [
+        { componentRef: 'U1', padNumber: '1', layer: 'top', xMil: 10 * MM, yMil: 3.5 * MM, widthMil: 40, heightMil: 40, rotationDeg: 0, shape: 'rect' },
+        { componentRef: 'U1', padNumber: '2', layer: 'top', xMil: 30 * MM, yMil: 20 * MM, widthMil: 40, heightMil: 40, rotationDeg: 0, shape: 'rect' },
+        { componentRef: 'U2', padNumber: '1', layer: 'top', xMil: 60 * MM, yMil: 40 * MM, widthMil: 40, heightMil: 40, rotationDeg: 0, shape: 'rect' },
+        { componentRef: 'U2', padNumber: '2', layer: 'top', xMil: 80 * MM, yMil: 55 * MM, widthMil: 40, heightMil: 40, rotationDeg: 0, shape: 'rect' },
+      ],
+      silkTexts: [],
+      // Shifted +58 mm in Y: y=58..116 mm vs pads y=3.5..55 mm
+      outlineSegments: [
+        { kind: 'line', layer: 11, x1Mil: 0, y1Mil: 58 * MM, x2Mil: 88 * MM, y2Mil: 58 * MM },
+        { kind: 'line', layer: 11, x1Mil: 88 * MM, y1Mil: 58 * MM, x2Mil: 88 * MM, y2Mil: 116 * MM },
+        { kind: 'line', layer: 11, x1Mil: 88 * MM, y1Mil: 116 * MM, x2Mil: 0, y2Mil: 116 * MM },
+        { kind: 'line', layer: 11, x1Mil: 0, y1Mil: 116 * MM, x2Mil: 0, y2Mil: 58 * MM },
+      ],
+      counts: { components: 2, pads: 4, silkTexts: 0, freeSilkTexts: 0, designatorSilkTexts: 0 },
+      warnings: [],
+    };
+    const report = auditLivePcb(snap);
+    expect(report.ok).toBe(false);
+    expect(report.outline.status).toBe('coordinate_frame_mismatch');
+    expect(report.outline.rawPadsOutsideCount).toBe(4);
+    expect(report.summary.padsOutsideOutlineCount).toBe(0);
+    expect(report.diagnostics.some((d) => d.code === 'PCB_COORDINATE_FRAME_MISMATCH')).toBe(true);
+    expect(report.diagnostics.some((d) => d.code === 'PCB_PAD_OUTSIDE_OUTLINE')).toBe(false);
+  });
+});

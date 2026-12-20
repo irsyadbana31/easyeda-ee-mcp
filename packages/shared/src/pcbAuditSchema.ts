@@ -188,6 +188,15 @@ export const PcbLiveGeometrySnapshotSchema = z.object({
       ),
       apiProbes: z.record(z.boolean()),
       notes: z.array(z.string()),
+      frameDiagnostics: z
+        .object({
+          coordinateFrame: z.literal('y_up_mil'),
+          padBBoxMil: PcbBBox2DSchema.optional(),
+          outlineBBoxMil: PcbBBox2DSchema.optional(),
+          outlineRawRectsExpanded: z.number().optional(),
+          outlineSourceKinds: z.record(z.number()).optional(),
+        })
+        .optional(),
     })
     .optional(),
   counts: z.object({

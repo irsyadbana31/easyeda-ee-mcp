@@ -165,7 +165,131 @@ function extractBounds(obj: unknown): PcbBBox2D | undefined {
   return undefined;
 }
 
-function parsePointArray(raw: unknown): PcbPoint2D[] {
+function unwrapPolygonSource(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+  const rec = raw as Record<string, unknown>;
+  if (typeof rec.getSource === 'function') {
+    try {
+      const src = (rec.getSource as () => unknown)();
+      if (src !== undefined) return src;
+    } catch {
+      // fall through to plain object fields
+    }
+  }
+  for (const key of ['source', 'polygon', 'complexPolygon', 'points', 'path']) {
+    if (rec[key] !== undefined) return rec[key];
+  }
+  return raw;
+}
+
+/**
+ * Expand EasyEDA Pro `TPcbSinglePolygon` rectangle `["R", x, y, width, height, rotDeg?, cornerRadius?]`
+ * in PCB **Y-UP** coordinates (1 mil). `(x, y)` is the **top-left** corner, so Y spans `[y - h, y]`.
+ */
+function expandRectCommandYUp(
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  rotDeg = 0,
+  cornerRadius = 0,
+  layer = 11,
+  id?: string,
+): { points: PcbPoint2D[]; segments: PcbOutlineSegment[] } {
+  const cx = x + w / 2;
+  const cy = y - h / 2;
+  const rad = (rotDeg * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const rotPt = (px: number, py: number): PcbPoint2D => {
+    if (Math.abs(rotDeg) < 1e-6) return { xMil: px, yMil: py };
+    const dx = px - cx;
+    const dy = py - cy;
+    return {
+      xMil: cx + dx * cos - dy * sin,
+      yMil: cy + dx * sin + dy * cos,
+    };
+  };
+
+  const r =
+    w > 0 && h > 0 && cornerRadius > 0
+      ? Math.min(cornerRadius, w / 2, h / 2)
+      : 0;
+
+  if (r > 1e-6) {
+    // Clockwise traversal starting near top-left in Y-UP space (each rounded corner turns CW: -90 deg)
+    const nodes: Array<{ p: PcbPoint2D; arcDeg?: number; c?: PcbPoint2D }> = [
+      { p: rotPt(x + r, y) },
+      { p: rotPt(x + w - r, y) },
+      { p: rotPt(x + w, y - r), arcDeg: -90, c: rotPt(x + w - r, y - r) },
+      { p: rotPt(x + w, y - h + r) },
+      { p: rotPt(x + w - r, y - h), arcDeg: -90, c: rotPt(x + w - r, y - h + r) },
+      { p: rotPt(x + r, y - h) },
+      { p: rotPt(x, y - h + r), arcDeg: -90, c: rotPt(x + r, y - h + r) },
+      { p: rotPt(x, y - r) },
+      { p: rotPt(x + r, y), arcDeg: -90, c: rotPt(x + r, y - r) },
+    ];
+    const segments: PcbOutlineSegment[] = [];
+    const points: PcbPoint2D[] = [];
+    for (let i = 0; i + 1 < nodes.length; i++) {
+      const a = nodes[i].p;
+      const b = nodes[i + 1].p;
+      const next = nodes[i + 1];
+      points.push(a);
+      if (next.arcDeg !== undefined && next.c !== undefined) {
+        segments.push({
+          ...(id ? { id } : {}),
+          kind: 'arc',
+          layer,
+          x1Mil: a.xMil,
+          y1Mil: a.yMil,
+          x2Mil: b.xMil,
+          y2Mil: b.yMil,
+          cxMil: next.c.xMil,
+          cyMil: next.c.yMil,
+          radiusMil: r,
+          arcAngleDeg: next.arcDeg,
+        });
+      } else {
+        segments.push({
+          ...(id ? { id } : {}),
+          kind: 'line',
+          layer,
+          x1Mil: a.xMil,
+          y1Mil: a.yMil,
+          x2Mil: b.xMil,
+          y2Mil: b.yMil,
+        });
+      }
+    }
+    return { points, segments };
+  }
+
+  const corners: PcbPoint2D[] = [
+    rotPt(x, y),
+    rotPt(x + w, y),
+    rotPt(x + w, y - h),
+    rotPt(x, y - h),
+  ];
+  const segments: PcbOutlineSegment[] = [];
+  for (let i = 0; i < 4; i++) {
+    const a = corners[i];
+    const b = corners[(i + 1) % 4];
+    segments.push({
+      ...(id ? { id } : {}),
+      kind: 'line',
+      layer,
+      x1Mil: a.xMil,
+      y1Mil: a.yMil,
+      x2Mil: b.xMil,
+      y2Mil: b.yMil,
+    });
+  }
+  return { points: corners, segments };
+}
+
+function parsePointArray(rawInput: unknown): PcbPoint2D[] {
+  const raw = unwrapPolygonSource(rawInput);
   if (!raw) return [];
   if (typeof raw === 'object' && !Array.isArray(raw)) {
     const rec = raw as Record<string, unknown>;
@@ -179,20 +303,16 @@ function parsePointArray(raw: unknown): PcbPoint2D[] {
   }
   if (!Array.isArray(raw) || raw.length === 0) return [];
 
-  // EasyEDA compact command stream: [x0, y0, 'L', x1, y1, 'ARC', angle, x2, y2, ...]
-  // or ['R', x, y, w, h, ...]
+  // EasyEDA compact command stream: ['R', x, y, w, h, rot?, cornerRadius?] (Y-UP top-left anchor)
   if (typeof raw[0] === 'string' && raw[0].toUpperCase() === 'R' && raw.length >= 5) {
     const x = num(raw[1]);
     const y = num(raw[2]);
     const w = num(raw[3]);
     const h = num(raw[4]);
+    const rot = raw.length >= 6 ? (num(raw[5]) ?? 0) : 0;
+    const cornerRadius = raw.length >= 7 ? (num(raw[6]) ?? 0) : 0;
     if (x !== undefined && y !== undefined && w !== undefined && h !== undefined) {
-      return [
-        { xMil: x, yMil: y },
-        { xMil: x + w, yMil: y },
-        { xMil: x + w, yMil: y + h },
-        { xMil: x, yMil: y + h },
-      ];
+      return expandRectCommandYUp(x, y, w, h, rot, cornerRadius).points;
     }
   }
 
@@ -295,33 +415,34 @@ function parsePolygonList(raw: unknown): PcbPoint2D[][] {
   return single.length >= 3 ? [single] : [];
 }
 
-function parsePolylineSegments(rawSource: unknown, layer: number, id?: string): PcbOutlineSegment[] {
+function parsePolylineSegments(
+  rawSource: unknown,
+  layer: number,
+  id?: string,
+): { segments: PcbOutlineSegment[]; rectExpanded: boolean } {
   const segs: PcbOutlineSegment[] = [];
-  const raw =
-    rawSource && typeof rawSource === 'object' && !Array.isArray(rawSource)
-      ? ((rawSource as Record<string, unknown>).source ??
-          (rawSource as Record<string, unknown>).polygon ??
-          (rawSource as Record<string, unknown>).complexPolygon ??
-          (rawSource as Record<string, unknown>).points)
-      : rawSource;
-  if (!Array.isArray(raw) || raw.length === 0) return segs;
+  const raw = unwrapPolygonSource(rawSource);
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return { segments: segs, rectExpanded: false };
+  }
 
-  // Command stream: [x0, y0, 'L', x1, y1, 'ARC', sweepDeg, x2, y2, ...]
+  // Command stream: ['R', x, y, w, h, rot?, cornerRadius?] (Y-UP top-left anchor)
+  // or [x0, y0, 'L', x1, y1, 'ARC', sweepDeg, x2, y2, ...]
   if (raw.some((tok) => typeof tok === 'string')) {
     if (typeof raw[0] === 'string' && raw[0].toUpperCase() === 'R' && raw.length >= 5) {
       const x = num(raw[1]);
       const y = num(raw[2]);
       const w = num(raw[3]);
       const h = num(raw[4]);
+      const rot = raw.length >= 6 ? (num(raw[5]) ?? 0) : 0;
+      const cornerRadius = raw.length >= 7 ? (num(raw[6]) ?? 0) : 0;
       if (x !== undefined && y !== undefined && w !== undefined && h !== undefined) {
-        segs.push(
-          { ...(id ? { id } : {}), kind: 'line', layer, x1Mil: x, y1Mil: y, x2Mil: x + w, y2Mil: y },
-          { ...(id ? { id } : {}), kind: 'line', layer, x1Mil: x + w, y1Mil: y, x2Mil: x + w, y2Mil: y + h },
-          { ...(id ? { id } : {}), kind: 'line', layer, x1Mil: x + w, y1Mil: y + h, x2Mil: x, y2Mil: y + h },
-          { ...(id ? { id } : {}), kind: 'line', layer, x1Mil: x, y1Mil: y + h, x2Mil: x, y2Mil: y },
-        );
+        return {
+          segments: expandRectCommandYUp(x, y, w, h, rot, cornerRadius, layer, id).segments,
+          rectExpanded: true,
+        };
       }
-      return segs;
+      return { segments: segs, rectExpanded: false };
     }
 
     let curX: number | undefined;
@@ -401,7 +522,7 @@ function parsePolylineSegments(rawSource: unknown, layer: number, id?: string): 
         i++;
       }
     }
-    return segs;
+    return { segments: segs, rectExpanded: false };
   }
 
   // Fallback: simple point list
@@ -417,7 +538,7 @@ function parsePolylineSegments(rawSource: unknown, layer: number, id?: string): 
       y2Mil: pts[i + 1].yMil,
     });
   }
-  return segs;
+  return { segments: segs, rectExpanded: false };
 }
 
 function extractArcGeometry(rawArc: unknown): {
@@ -798,6 +919,11 @@ export async function handleReadPcbGeometry(
   // Lines -> copper tracks + BoardOutline segments
   const tracks: PcbLiveTrackGeometry[] = [];
   const outlineSegments: PcbOutlineSegment[] = [];
+  const outlineSourceKinds: Record<string, number> = {};
+  let outlineRawRectsExpanded = 0;
+  const bumpOutlineKind = (k: string, count = 1) => {
+    outlineSourceKinds[k] = (outlineSourceKinds[k] ?? 0) + count;
+  };
   let rawLineCount = 0;
   let skippedLineCount = 0;
 
@@ -825,6 +951,7 @@ export async function handleReadPcbGeometry(
           x2Mil: x2,
           y2Mil: y2,
         });
+        bumpOutlineKind('line');
       } else if (layerInfo.isCopper) {
         const netRaw = safeReadState(ln, 'Net');
         const widthRaw = num(safeReadState(ln, 'LineWidth') ?? safeReadState(ln, 'Width')) ?? 0;
@@ -883,6 +1010,7 @@ export async function handleReadPcbGeometry(
           ...(geom.radiusMil !== undefined ? { radiusMil: geom.radiusMil } : {}),
           ...(geom.arcAngleDeg !== undefined ? { arcAngleDeg: geom.arcAngleDeg } : {}),
         });
+        bumpOutlineKind('arc');
         keptArcCount++;
       } else if (layerInfo.isCopper) {
         const netRaw = safeReadState(a, 'Net');
@@ -932,7 +1060,7 @@ export async function handleReadPcbGeometry(
         safeReadState(pl, 'Source') ??
         safeReadState(pl, 'Points');
       const id = extractPrimitiveId(pl);
-      const segs = parsePolylineSegments(rawSrc, layerInfo.id, id);
+      const { segments: segs, rectExpanded } = parsePolylineSegments(rawSrc, layerInfo.id, id);
       if (segs.length === 0) {
         skippedPolyCount++;
         continue;
@@ -940,6 +1068,12 @@ export async function handleReadPcbGeometry(
       keptPolyCount++;
       if (layerInfo.isOutline) {
         outlineSegments.push(...segs);
+        if (rectExpanded) {
+          outlineRawRectsExpanded++;
+          bumpOutlineKind('polyline_R');
+        } else {
+          bumpOutlineKind('polyline_path');
+        }
       } else {
         const netRaw = safeReadState(pl, 'Net');
         const widthRaw = num(safeReadState(pl, 'LineWidth') ?? safeReadState(pl, 'Width')) ?? 0;
@@ -1154,6 +1288,40 @@ export async function handleReadPcbGeometry(
     if (Number.isFinite(bbox.minX)) outlineBoundsMil = bbox;
   }
 
+  // Pad bounding box for raw frame diagnostics
+  let padBBoxMil: PcbBBox2D | undefined;
+  if (pads.length > 0) {
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const p of pads) {
+      if (p.xMil < minX) minX = p.xMil;
+      if (p.yMil < minY) minY = p.yMil;
+      if (p.xMil > maxX) maxX = p.xMil;
+      if (p.yMil > maxY) maxY = p.yMil;
+    }
+    padBBoxMil = { minX, minY, maxX, maxY };
+  }
+
+  if (outlineRawRectsExpanded > 0) {
+    notes.push(
+      `Expanded ${outlineRawRectsExpanded} outline 'R' rectangle primitive(s) using EasyEDA Pro Y-UP top-left convention [y - h, y].`,
+    );
+  }
+  if (
+    outlineBoundsMil &&
+    padBBoxMil &&
+    (outlineBoundsMil.maxX < padBBoxMil.minX ||
+      padBBoxMil.maxX < outlineBoundsMil.minX ||
+      outlineBoundsMil.maxY < padBBoxMil.minY ||
+      padBBoxMil.maxY < outlineBoundsMil.minY)
+  ) {
+    notes.push(
+      `coordinate_frame_mismatch: outline bbox [${outlineBoundsMil.minX.toFixed(1)}..${outlineBoundsMil.maxX.toFixed(1)}, ${outlineBoundsMil.minY.toFixed(1)}..${outlineBoundsMil.maxY.toFixed(1)}] mil does not intersect pad bbox [${padBBoxMil.minX.toFixed(1)}..${padBBoxMil.maxX.toFixed(1)}, ${padBBoxMil.minY.toFixed(1)}..${padBBoxMil.maxY.toFixed(1)}] mil.`,
+    );
+  }
+
   const freeSilkTexts = silkTexts.filter((s) => s.kind === 'free_text').length;
   const designatorSilkTexts = silkTexts.length - freeSilkTexts;
 
@@ -1187,7 +1355,18 @@ export async function handleReadPcbGeometry(
     outlineSegments,
     ...(outlineBoundsMil ? { outlineBoundsMil } : {}),
     capabilities,
-    rawDiagnostics: { rawVsClean, apiProbes, notes },
+    rawDiagnostics: {
+      rawVsClean,
+      apiProbes,
+      notes,
+      frameDiagnostics: {
+        coordinateFrame: 'y_up_mil',
+        ...(padBBoxMil ? { padBBoxMil } : {}),
+        ...(outlineBoundsMil ? { outlineBBoxMil: outlineBoundsMil } : {}),
+        outlineRawRectsExpanded,
+        outlineSourceKinds,
+      },
+    },
     counts: {
       components: rawComps.length,
       pads: pads.length,

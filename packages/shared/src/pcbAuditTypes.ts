@@ -1,3 +1,11 @@
+/**
+ * Coordinate-frame contract: ALL PCB geometry coordinates in `PcbLiveGeometrySnapshot`
+ * are normalized into a single EasyEDA Pro PCB **Y-UP** frame in **1 mil** units.
+ *
+ * In EasyEDA Pro `TPcbSinglePolygon`, standalone rectangles `["R", x, y, width, height, rot?, cornerRadius?]`
+ * store `(x, y)` as the **top-left** corner in Y-UP space (so Y spans `[y - height, y]`).
+ * Ingestion handlers must expand `"R"` and unwrap polygon sources once before auditing.
+ */
 export interface PcbPoint2D {
   xMil: number;
   yMil: number;
@@ -114,10 +122,19 @@ export interface PcbRawCleanStat {
   skipped: number;
 }
 
+export interface PcbFrameDiagnostics {
+  coordinateFrame: 'y_up_mil';
+  padBBoxMil?: PcbBBox2D;
+  outlineBBoxMil?: PcbBBox2D;
+  outlineRawRectsExpanded?: number;
+  outlineSourceKinds?: Record<string, number>;
+}
+
 export interface PcbGeometryRawDiagnostics {
   rawVsClean: Record<string, PcbRawCleanStat>;
   apiProbes: Record<string, boolean>;
   notes: string[];
+  frameDiagnostics?: PcbFrameDiagnostics;
 }
 
 export interface PcbKeepoutZoneInput {
@@ -271,7 +288,7 @@ export interface PcbLiveAuditReport {
   };
   outline: {
     hasOutline: boolean;
-    status: 'ok' | 'outline_unavailable' | 'open_outline_bbox_fallback';
+    status: 'ok' | 'outline_unavailable' | 'open_outline_bbox_fallback' | 'coordinate_frame_mismatch';
     bboxMil?: PcbBBox2D;
     bboxMm?: PcbBBox2D;
     widthMm?: number;
@@ -281,6 +298,7 @@ export interface PcbLiveAuditReport {
     notchCount: number;
     notches: PcbOutlineNotch[];
     padsOutsideOutline: PcbPadOutsideOutline[];
+    rawPadsOutsideCount?: number;
   };
   keepoutCopper: {
     status: 'ok' | 'pour_island_unavailable' | 'no_zones';
@@ -300,5 +318,6 @@ export interface PcbLiveAuditReport {
     apiProbes: Record<string, boolean>;
     warnings: string[];
     notes: string[];
+    frameDiagnostics?: PcbFrameDiagnostics;
   };
 }
