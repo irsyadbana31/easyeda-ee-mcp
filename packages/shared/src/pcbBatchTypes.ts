@@ -1,3 +1,15 @@
+import type {
+  PcbGeometryRawDiagnostics,
+  PcbLiveArcGeometry,
+  PcbLiveFillGeometry,
+  PcbLiveGeometryCapabilities,
+  PcbLivePourGeometry,
+  PcbLiveRegionGeometry,
+  PcbLiveTrackGeometry,
+  PcbLiveViaGeometry,
+  PcbOutlineSegment,
+} from './pcbAuditTypes.js';
+
 export type PcbPrimitiveKind =
   | 'component'
   | 'line'
@@ -149,15 +161,34 @@ export interface PcbLiveSilkTextGeometry {
 
 export interface PcbLiveGeometrySnapshot {
   pcbUuid?: string;
+  projectUuid?: string;
+  projectName?: string;
+  units?: 'mil';
   pads: PcbLivePadGeometry[];
   silkTexts: PcbLiveSilkTextGeometry[];
+  tracks?: PcbLiveTrackGeometry[];
+  arcs?: PcbLiveArcGeometry[];
+  vias?: PcbLiveViaGeometry[];
+  pours?: PcbLivePourGeometry[];
+  fills?: PcbLiveFillGeometry[];
+  regions?: PcbLiveRegionGeometry[];
+  outlineSegments?: PcbOutlineSegment[];
   outlineBoundsMil?: { minX: number; minY: number; maxX: number; maxY: number };
+  capabilities?: PcbLiveGeometryCapabilities;
+  rawDiagnostics?: PcbGeometryRawDiagnostics;
   counts: {
     components: number;
     pads: number;
     silkTexts: number;
     freeSilkTexts: number;
     designatorSilkTexts: number;
+    tracks?: number;
+    arcs?: number;
+    vias?: number;
+    pours?: number;
+    fills?: number;
+    regions?: number;
+    outlineSegments?: number;
   };
   warnings: string[];
 }

@@ -66,11 +66,12 @@ describe('MCP Server & WebSocket Bridge Integration', () => {
     return ws;
   }
 
-  it('registers 17 focused MCP tools (11 core EE + 6 sidecar)', async () => {
+  it('registers 18 focused MCP tools (12 core EE + 6 sidecar)', async () => {
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
     expect(names).toEqual([
       'ee_apply_schematic',
+      'ee_audit_live_pcb',
       'ee_audit_live_schematic',
       'ee_batch_pcb_ops',
       'ee_batch_sch_ops',
@@ -88,6 +89,88 @@ describe('MCP Server & WebSocket Bridge Integration', () => {
       'sidecar_parse_jlcpcb_csvs',
       'sidecar_verify_disk_artifacts',
     ]);
+  });
+
+  it('forwards ee_audit_live_pcb over WS bridge and reports pour_island_unavailable honestly', async () => {
+    const ws = await connectMockEasyEda();
+    ws.on('message', (raw) => {
+      const req = JSON.parse(raw.toString()) as BridgeRequest;
+      if (req.type === 'request' && req.method === 'pcb.read_geometry') {
+        ws.send(
+          JSON.stringify({
+            type: 'response',
+            id: req.id,
+            ok: true,
+            result: {
+              pcbUuid: 'pcb-audit-1',
+              projectUuid: 'proj-1',
+              pads: [],
+              silkTexts: [],
+              tracks: [
+                { net: 'USB_DP', layer: 1, layerName: 'TopLayer', x1Mil: 0, y1Mil: 0, x2Mil: 100, y2Mil: 0, widthMil: 8 },
+                { net: 'USB_DM', layer: 1, layerName: 'TopLayer', x1Mil: 0, y1Mil: 20, x2Mil: 100, y2Mil: 20, widthMil: 8 },
+              ],
+              arcs: [],
+              vias: [],
+              pours: [
+                {
+                  id: 'pour-gnd',
+                  net: 'GND',
+                  layer: 1,
+                  layerName: 'TopLayer',
+                  sourcePolygon: [
+                    { xMil: 0, yMil: 0 },
+                    { xMil: 500, yMil: 0 },
+                    { xMil: 500, yMil: 500 },
+                    { xMil: 0, yMil: 500 },
+                  ],
+                  islandSource: 'unavailable',
+                },
+              ],
+              fills: [],
+              regions: [],
+              outlineSegments: [],
+              capabilities: {
+                hasPads: true,
+                hasSilkTexts: true,
+                hasTracks: true,
+                hasArcs: true,
+                hasVias: true,
+                hasFills: true,
+                hasPours: true,
+                hasPourIslands: false,
+                hasRegions: true,
+                hasPolylines: true,
+                hasOutlineSegments: false,
+              },
+              counts: { components: 0, pads: 0, silkTexts: 0, freeSilkTexts: 0, designatorSilkTexts: 0, tracks: 2, pours: 1 },
+              warnings: [],
+            },
+          }),
+        );
+      }
+    });
+
+    const res = await client.callTool({
+      name: 'ee_audit_live_pcb',
+      arguments: {
+        expectedProjectUuid: 'proj-1',
+        keepoutZones: [{ name: 'ANT', minXmm: 0, minYmm: 0, maxXmm: 10, maxYmm: 10, layers: [1] }],
+        diffPairs: [{ name: 'USB', netP: 'USB_DP', netN: 'USB_DM', maxSkewMm: 0.1 }],
+      },
+    });
+    expect(res.isError).toBe(false);
+    const body = parseToolJson(res) as {
+      ok: boolean;
+      keepoutCopper: { status: string; zones: Array<{ byLayer: Array<{ copperPercent: number | null; source: string }> }> };
+      diffPairs: Array<{ skewMm: number; passed: boolean }>;
+    };
+    expect(body.ok).toBe(true);
+    expect(body.keepoutCopper.status).toBe('pour_island_unavailable');
+    expect(body.keepoutCopper.zones[0].byLayer[0].copperPercent).toBeNull();
+    expect(body.keepoutCopper.zones[0].byLayer[0].source).toBe('pour_island_unavailable');
+    expect(body.diffPairs[0].skewMm).toBe(0);
+    expect(body.diffPairs[0].passed).toBe(true);
   });
 
   it('forwards ee_batch_sch_ops over WS bridge and signals isError=true on failure', async () => {

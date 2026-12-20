@@ -26,7 +26,7 @@ function round2(n: number): number {
   return Math.round(n * 100) / 100;
 }
 
-function buildPadPolygon(
+export function buildPadPolygon(
   cx: number,
   cy: number,
   w: number,
@@ -63,7 +63,7 @@ function buildPadPolygon(
   }));
 }
 
-function polyAABB(pts: Pt[]): AABB {
+export function polyAABB(pts: Pt[]): AABB {
   let minX = Infinity;
   let minY = Infinity;
   let maxX = -Infinity;
@@ -123,7 +123,7 @@ function distPointToSegment(p: Pt, a: Pt, b: Pt): number {
   return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
 }
 
-function convexPolygonDistance(a: Pt[], b: Pt[]): number {
+export function convexPolygonDistance(a: Pt[], b: Pt[]): number {
   if (convexPolygonsIntersect(a, b)) return 0;
   let best = Infinity;
   for (const p of a) {
@@ -158,7 +158,7 @@ function ensureCCW(poly: Pt[]): Pt[] {
 /**
  * Exact convex polygon intersection area via Sutherland-Hodgman clipping.
  */
-function convexPolygonIntersectionArea(subjectRaw: Pt[], clipRaw: Pt[]): number {
+export function convexPolygonIntersectionArea(subjectRaw: Pt[], clipRaw: Pt[]): number {
   if (subjectRaw.length < 3 || clipRaw.length < 3) return 0;
   let output = ensureCCW(subjectRaw);
   const clip = ensureCCW(clipRaw);
@@ -421,7 +421,7 @@ export interface SilkBoundsAuditResult {
   allowedOverhang: SilkOverhangAllowEntry[];
 }
 
-function estimateSilkTextBounds(item: PcbSilkTextSnapshot): {
+export function estimateSilkTextBounds(item: PcbSilkTextSnapshot): {
   bounds: ComponentBoundsMil;
   estimated: boolean;
   estWidthMil: number;

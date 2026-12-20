@@ -40,7 +40,7 @@ export async function handleBridgeRequest(
       return handlePcbBatchApply(eda, params);
 
     case 'pcb.read_geometry':
-      return handleReadPcbGeometry(eda);
+      return handleReadPcbGeometry(eda, params);
 
     case 'library.search': {
       const query = String(params?.query ?? '');

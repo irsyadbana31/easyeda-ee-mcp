@@ -5,6 +5,10 @@ import { z } from 'zod';
 import {
   LiveSchematicSnapshotSchema,
   PcbBatchOpSchema,
+  PcbClearancePairInputSchema,
+  PcbDiffPairInputSchema,
+  PcbKeepoutZoneInputSchema,
+  PcbLiveGeometrySnapshotSchema,
   SchBatchOpSchema,
   SchPostBatchHookSchema,
   SchematicBlueprintSchema,
@@ -13,10 +17,11 @@ import {
   type LiveSchematicSnapshot,
   type PcbBatchApplyResult,
   type PcbBatchOpResult,
+  type PcbLiveGeometrySnapshot,
   type SchBatchApplyResult,
   type SchBatchOpResult,
 } from '@easyeda-ee-mcp/shared';
-import { IdempotencyJournal, computeStepHash } from '@easyeda-ee-mcp/sidecar';
+import { IdempotencyJournal, auditLivePcb, computeStepHash } from '@easyeda-ee-mcp/sidecar';
 import { layoutSchematic, renderSchematicSvg } from '@easyeda-ee-mcp/ee-layout';
 import {
   auditLiveSchematic,
@@ -676,6 +681,71 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
         };
 
         return jsonResult(finalReport, !finalReport.ok);
+      } catch (err) {
+        return formatErrorResult(err);
+      }
+    },
+  );
+
+  // 18. ee_audit_live_pcb
+  server.registerTool(
+    'ee_audit_live_pcb',
+    {
+      description:
+        'Read-only deterministic arc-aware PCB audit: silk-to-pad overlap & clearance, copper % in keepout zones across layers (honestly reporting pour_island_unavailable when live pour islands are absent), named net-pair clearance, exact arc-aware diff-pair length/skew, board outline bbox + concave notches/cutouts, pads outside outline, via counts & via-in-pad, plus raw-vs-clean diagnostics.',
+      inputSchema: {
+        snapshot: PcbLiveGeometrySnapshotSchema.optional(),
+        expectedProjectUuid: z.string().min(1).optional(),
+        silkPadMinClearanceMm: z.number().nonnegative().optional(),
+        silkOverhangAllow: z.array(z.string()).optional(),
+        keepoutZones: z.array(PcbKeepoutZoneInputSchema).optional(),
+        clearancePairs: z.array(PcbClearancePairInputSchema).optional(),
+        diffPairs: z.array(PcbDiffPairInputSchema).optional(),
+      },
+    },
+    async ({
+      snapshot,
+      expectedProjectUuid,
+      silkPadMinClearanceMm,
+      silkOverhangAllow,
+      keepoutZones,
+      clearancePairs,
+      diffPairs,
+    }) => {
+      try {
+        const targetSnapshot = snapshot
+          ? (snapshot as PcbLiveGeometrySnapshot)
+          : ((await bridge.request(
+              'pcb.read_geometry',
+              expectedProjectUuid ? { expectedProjectUuid } : undefined,
+              30_000,
+            )) as PcbLiveGeometrySnapshot);
+
+        if (
+          expectedProjectUuid &&
+          snapshot &&
+          targetSnapshot.projectUuid &&
+          targetSnapshot.projectUuid !== expectedProjectUuid
+        ) {
+          return jsonResult(
+            {
+              ok: false,
+              code: 'PROJECT_IDENTITY_MISMATCH',
+              message: `Expected project ${expectedProjectUuid}, got ${targetSnapshot.projectUuid}`,
+            },
+            true,
+          );
+        }
+
+        const report = auditLivePcb(targetSnapshot, {
+          expectedProjectUuid,
+          silkPadMinClearanceMm,
+          silkOverhangAllow,
+          keepoutZones,
+          clearancePairs,
+          diffPairs,
+        });
+        return jsonResult(report);
       } catch (err) {
         return formatErrorResult(err);
       }

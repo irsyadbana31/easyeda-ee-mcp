@@ -119,15 +119,42 @@ function segIntersectsInnerRect(s: Seg, r: Rect): boolean {
   );
 }
 
+function gradeForScore(score: number): AuditGrade {
+  return score >= 90 ? 'A' : score >= 80 ? 'B' : score >= 70 ? 'C' : score >= 60 ? 'D' : 'F';
+}
+
+function inferLiveTextBBox(
+  t: { text: string; x: number; y: number; rotation?: number; bbox?: Rect },
+): { r: Rect; estimated: boolean } {
+  if (t.bbox) return { r: t.bbox, estimated: false };
+  const lines = t.text.split(/\r?\n/);
+  const maxLen = Math.max(1, ...lines.map((ln) => ln.trim().length));
+  const rawW = maxLen * 5.2;
+  const rawH = Math.max(8, lines.length * 9);
+  const rot = ((Math.round((t.rotation ?? 0) / 90) * 90) % 360 + 360) % 360;
+  const vertical = rot === 90 || rot === 270;
+  const width = vertical ? rawH : rawW;
+  const height = vertical ? rawW : rawH;
+  return {
+    r: { x: t.x, y: t.y - height, width, height },
+    estimated: true,
+  };
+}
+
 export function auditLiveSchematic(
   snapshot: LiveSchematicSnapshot,
   options: LiveAuditOptions = {},
 ): LiveAuditReport {
   const diagnostics: VerificationDiagnostic[] = [];
-  let deduction = 0;
+  let electricalDeduction = 0;
+  let gridCosmeticDeduction = 0;
   const addDiag = (diag: VerificationDiagnostic, points: number) => {
     diagnostics.push(diag);
-    deduction += points;
+    electricalDeduction += points;
+  };
+  const addCosmeticDiag = (diag: VerificationDiagnostic, points: number) => {
+    diagnostics.push(diag);
+    gridCosmeticDeduction += points;
   };
 
   const caps = snapshot.capabilities ?? {
@@ -163,28 +190,44 @@ export function auditLiveSchematic(
   const mergedSegs: Seg[] = dedup.mergedSegments;
   const segs: Seg[] = dedup.segments;
 
-  let diagonalOrOffGridWires = 0;
+  let diagonalWires = 0;
+  let offGridOrthoWires = 0;
   for (const s of mergedSegs) {
-    if (
-      (s.x1 !== s.x2 && s.y1 !== s.y2) ||
+    const isDiagonal = s.x1 !== s.x2 && s.y1 !== s.y2;
+    const isOffGrid =
       !isOnGrid(s.x1, GRID_UNIT) ||
       !isOnGrid(s.y1, GRID_UNIT) ||
       !isOnGrid(s.x2, GRID_UNIT) ||
-      !isOnGrid(s.y2, GRID_UNIT)
-    ) {
-      diagonalOrOffGridWires++;
+      !isOnGrid(s.y2, GRID_UNIT);
+    if (isDiagonal) {
+      diagonalWires++;
+    } else if (isOffGrid) {
+      offGridOrthoWires++;
     }
   }
-  if (diagonalOrOffGridWires > 0) {
+  const diagonalOrOffGridWires = diagonalWires + offGridOrthoWires;
+  if (diagonalWires > 0) {
     addDiag(
       {
         code: 'SCH_DIAGONAL_OR_OFF_GRID_WIRE',
         severity: 'error',
         category: 'layout',
-        message: `Found ${diagonalOrOffGridWires} non-orthogonal or off-10-unit-grid wire segment(s).`,
-        suggestion: 'Snap all wire endpoints to the 10-unit (100 mil) grid and route strictly horizontally/vertically.',
+        message: `Found ${diagonalWires} non-orthogonal (diagonal) wire segment(s).`,
+        suggestion: 'Route all schematic wires strictly horizontally/vertically on the 10-unit (100 mil) grid.',
       },
-      Math.min(30, diagonalOrOffGridWires * 10),
+      Math.min(30, diagonalWires * 10),
+    );
+  }
+  if (offGridOrthoWires > 0) {
+    addCosmeticDiag(
+      {
+        code: 'SCH_OFF_GRID_ORTHO_WIRE',
+        severity: 'warning',
+        category: 'layout',
+        message: `Found ${offGridOrthoWires} orthogonal wire segment(s) off the 10-unit grid (cosmetic grid drift; excluded from electricalDraftingScore).`,
+        suggestion: 'Snap orthogonal wire endpoints to the 10-unit (100 mil) grid for clean symbol alignment.',
+      },
+      Math.min(30, offGridOrthoWires * 3),
     );
   }
 
@@ -440,6 +483,46 @@ export function auditLiveSchematic(
     );
   }
 
+  // 7b. Annotation Text Overlaps (text-vs-text and text-vs-component body)
+  let annotationTextOverlaps = 0;
+  let annotationBodyOverlaps = 0;
+  let textOverlapSource: 'bbox' | 'inferred' | 'mixed' | 'none' = 'none';
+  if (caps.hasTexts && snapshot.texts.length > 0) {
+    const textBoxes = snapshot.texts
+      .filter((t) => t.text.trim().length > 0)
+      .map((t) => ({ text: t.text.trim(), ...inferLiveTextBBox(t) }));
+    const hasMeasured = textBoxes.some((tb) => !tb.estimated);
+    const hasEstimated = textBoxes.some((tb) => tb.estimated);
+    textOverlapSource =
+      hasMeasured && hasEstimated ? 'mixed' : hasMeasured ? 'bbox' : hasEstimated ? 'inferred' : 'none';
+
+    for (let i = 0; i < textBoxes.length; i++) {
+      for (let j = i + 1; j < textBoxes.length; j++) {
+        if (rectsOverlap(textBoxes[i].r, textBoxes[j].r, 0)) {
+          annotationTextOverlaps++;
+        }
+      }
+      for (const cb of compBBoxes) {
+        if (rectsOverlap(textBoxes[i].r, cb.r, 0)) {
+          annotationBodyOverlaps++;
+        }
+      }
+    }
+  }
+  const textOverlaps = annotationTextOverlaps + annotationBodyOverlaps;
+  if (textOverlaps > 0) {
+    addDiag(
+      {
+        code: 'SCH_ANNOTATION_TEXT_OVERLAP',
+        severity: 'warning',
+        category: 'layout',
+        message: `Detected ${textOverlaps} annotation text overlap(s) (${annotationTextOverlaps} text-text, ${annotationBodyOverlaps} text-body; bbox source=${textOverlapSource}).`,
+        suggestion: 'Reposition zone headers/notes so annotations never collide with other texts or component bodies.',
+      },
+      Math.min(15, textOverlaps * 3),
+    );
+  }
+
   // 8. Wire Through Body
   let wireBodyCollisions = 0;
   for (const s of mergedSegs) {
@@ -593,9 +676,12 @@ export function auditLiveSchematic(
     );
   }
 
-  const score = Math.max(0, 100 - deduction);
-  const grade: AuditGrade =
-    score >= 90 ? 'A' : score >= 80 ? 'B' : score >= 70 ? 'C' : score >= 60 ? 'D' : 'F';
+  const electricalDraftingScore = Math.max(0, 100 - electricalDeduction);
+  const electricalDraftingGrade = gradeForScore(electricalDraftingScore);
+  const gridCosmeticScore = Math.max(0, 100 - gridCosmeticDeduction);
+  const gridCosmeticGrade = gradeForScore(gridCosmeticScore);
+  const score = Math.max(0, 100 - electricalDeduction - gridCosmeticDeduction);
+  const grade = gradeForScore(score);
   const errorCount = diagnostics.filter((d) => d.severity === 'error').length;
   const warningCount = diagnostics.filter((d) => d.severity === 'warning').length;
   const infoCount = diagnostics.filter((d) => d.severity === 'info').length;
@@ -603,7 +689,11 @@ export function auditLiveSchematic(
   return {
     score,
     grade,
-    passed: errorCount === 0 && score >= 75,
+    electricalDraftingScore,
+    electricalDraftingGrade,
+    gridCosmeticScore,
+    gridCosmeticGrade,
+    passed: errorCount === 0 && electricalDraftingScore >= 75,
     errorCount,
     warningCount,
     infoCount,
@@ -619,8 +709,14 @@ export function auditLiveSchematic(
       ncNetShorts,
       componentOverlaps,
       labelOverlaps,
+      textOverlaps,
+      annotationTextOverlaps,
+      annotationBodyOverlaps,
+      textOverlapSource,
       wireBodyCollisions,
       diagonalOrOffGridWires,
+      diagonalWires,
+      offGridOrthoWires,
       fourWayJunctions,
       collinearWireOverlaps,
       rawSegments: dedup.stats.rawSegments,

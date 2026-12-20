@@ -199,6 +199,15 @@ export interface EdaRuntime {
     ): Promise<unknown>;
     delete?(ids: string | string[]): Promise<unknown>;
   };
+  pcb_PrimitiveArc?: {
+    getAll?(): Promise<unknown[]>;
+  };
+  pcb_PrimitivePolyline?: {
+    getAll?(): Promise<unknown[]>;
+  };
+  pcb_PrimitiveFill?: {
+    getAll?(): Promise<unknown[]>;
+  };
   pcb_PrimitiveVia?: {
     getAll?(): Promise<unknown[]>;
     create?(

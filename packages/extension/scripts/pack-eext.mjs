@@ -50,6 +50,7 @@ function buildStandaloneCjsBundle() {
     'shared/layoutIr.js': transpileCjs(resolve(repoRoot, 'packages/shared/src/layoutIr.ts')),
     'shared/liveSchematicTypes.js': transpileCjs(resolve(repoRoot, 'packages/shared/src/liveSchematicTypes.ts')),
     'shared/pcbBatchTypes.js': transpileCjs(resolve(repoRoot, 'packages/shared/src/pcbBatchTypes.ts')),
+    'shared/pcbAuditTypes.js': transpileCjs(resolve(repoRoot, 'packages/shared/src/pcbAuditTypes.ts')),
     'shared/schBatchTypes.js': transpileCjs(resolve(repoRoot, 'packages/shared/src/schBatchTypes.ts')),
 
     'ee-layout/symbolGeometry.js': transpileCjs(resolve(repoRoot, 'packages/ee-layout/src/symbolGeometry.ts')),
@@ -91,6 +92,7 @@ ${modEntries},
         require("shared/layoutIr.js"),
         require("shared/liveSchematicTypes.js"),
         require("shared/pcbBatchTypes.js"),
+        require("shared/pcbAuditTypes.js"),
         require("shared/schBatchTypes.js")
       );
     },

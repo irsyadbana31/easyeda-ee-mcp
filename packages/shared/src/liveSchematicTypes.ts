@@ -432,8 +432,14 @@ export interface LiveAuditMetrics {
   ncNetShorts: number;
   componentOverlaps: number;
   labelOverlaps: number;
+  textOverlaps: number;
+  annotationTextOverlaps: number;
+  annotationBodyOverlaps: number;
+  textOverlapSource: 'bbox' | 'inferred' | 'mixed' | 'none';
   wireBodyCollisions: number;
   diagonalOrOffGridWires: number;
+  diagonalWires: number;
+  offGridOrthoWires: number;
   fourWayJunctions: number;
   collinearWireOverlaps: number;
   rawSegments: number;
@@ -451,6 +457,10 @@ export type AuditGrade = 'A' | 'B' | 'C' | 'D' | 'F';
 export interface LiveAuditReport {
   score: number;
   grade: AuditGrade;
+  electricalDraftingScore: number;
+  electricalDraftingGrade: AuditGrade;
+  gridCosmeticScore: number;
+  gridCosmeticGrade: AuditGrade;
   passed: boolean;
   errorCount: number;
   warningCount: number;
