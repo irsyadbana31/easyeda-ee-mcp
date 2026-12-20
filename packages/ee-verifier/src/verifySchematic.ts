@@ -1,6 +1,7 @@
 import {
   parseBlueprint,
   type LayoutResult,
+  type PinContract,
   type SchematicBlueprint,
   type VerificationDiagnostic,
   type VerificationReport,
@@ -9,10 +10,12 @@ import { layoutSchematic } from '@easyeda-ee-mcp/ee-layout';
 import { runErcRules } from './ercRules.js';
 import { runEeAssertions } from './eeAssertions.js';
 import { runLayoutLint } from './layoutLint.js';
+import { runPinContractChecks } from './pinContract.js';
 
 export interface VerifyOptions {
   layout?: LayoutResult;
   includeLayoutLint?: boolean;
+  pinContracts?: PinContract[];
 }
 
 export function verifySchematic(
@@ -25,6 +28,11 @@ export function verifySchematic(
 
   diagnostics.push(...runErcRules(bp));
   diagnostics.push(...runEeAssertions(bp));
+
+  if (options.pinContracts && options.pinContracts.length > 0) {
+    checksRun.push('pin_contract');
+    diagnostics.push(...runPinContractChecks(bp, options.pinContracts));
+  }
 
   if (options.includeLayoutLint !== false) {
     checksRun.push('layout_lint');

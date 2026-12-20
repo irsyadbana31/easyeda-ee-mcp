@@ -149,6 +149,8 @@ export interface SchReadbackDeltaCheck {
 
 export interface SchBatchApplyResult {
   ok: boolean;
+  status?: 'ok' | 'partial' | 'failed' | 'rolled_back' | 'dry_run';
+  pendingHooks?: string[];
   applied: boolean;
   dryRun?: boolean;
   totalOps: number;

@@ -193,8 +193,17 @@ export interface PcbLiveGeometrySnapshot {
   warnings: string[];
 }
 
+export type BatchOutcomeStatus =
+  | 'ok'
+  | 'partial'
+  | 'failed'
+  | 'rolled_back'
+  | 'dry_run';
+
 export interface PcbBatchApplyResult {
   ok: boolean;
+  status?: BatchOutcomeStatus;
+  pendingHooks?: string[];
   applied: boolean;
   totalOps: number;
   executedCount: number;

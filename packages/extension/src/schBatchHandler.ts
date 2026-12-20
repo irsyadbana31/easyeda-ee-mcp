@@ -547,6 +547,7 @@ export async function handleSchBatchApply(
     const failedCount = dryResults.filter((r) => r.status === 'failed').length;
     return {
       ok: failedCount === 0,
+      status: 'dry_run',
       applied: false,
       dryRun: true,
       totalOps: rawOps.length,
@@ -1579,8 +1580,22 @@ export async function handleSchBatchApply(
     }
   }
 
+  const pendingHooks = hookResults
+    .filter((hr) => !hr.ok)
+    .map((hr) => `${hr.hook}:${hr.status}`);
+  const status =
+    !batchOk
+      ? rolledBackCount > 0
+        ? 'rolled_back'
+        : 'failed'
+      : pendingHooks.length > 0
+        ? 'partial'
+        : 'ok';
+
   return {
     ok: batchOk,
+    status,
+    ...(pendingHooks.length > 0 ? { pendingHooks } : {}),
     applied: batchOk || rolledBackCount === 0,
     totalOps: rawOps.length,
     executedCount: results.length,

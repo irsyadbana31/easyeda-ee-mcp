@@ -861,6 +861,7 @@ export async function handlePcbBatchApply(
   // Execute post-batch hooks ONLY when batch succeeded; hook failures NEVER trigger rollback.
   let hookResults: PcbBatchHookResult[] | undefined;
   let boardSaved = false;
+  const pendingHooks: string[] = [];
   if (failedCount === 0 && requestedHooks.length > 0) {
     hookResults = [];
     for (const hook of requestedHooks) {
@@ -868,12 +869,26 @@ export async function handlePcbBatchApply(
       hookResults.push(hr);
       if (hook === 'save' && hr.ok) {
         boardSaved = true;
+      } else if (!hr.ok) {
+        pendingHooks.push(`${hr.hook}:${hr.status}`);
       }
     }
   }
 
+  const batchOk = failedCount === 0;
+  const status =
+    !batchOk
+      ? rolledBackCount > 0
+        ? 'rolled_back'
+        : 'failed'
+      : pendingHooks.length > 0
+        ? 'partial'
+        : 'ok';
+
   return {
-    ok: failedCount === 0,
+    ok: batchOk,
+    status,
+    ...(pendingHooks.length > 0 ? { pendingHooks } : {}),
     applied,
     totalOps: allOps.length,
     executedCount: results.length,

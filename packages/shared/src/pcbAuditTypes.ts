@@ -252,6 +252,20 @@ export interface PcbAuditDiagnostic {
   nets?: string[];
 }
 
+export interface SchematicPcbParity {
+  matched: boolean;
+  baselineNetCount: number;
+  candidateNetCount: number;
+  matchedNetCount: number;
+  missingConnections: Array<{ net: string; pins: string[] }>;
+  extraConnections: Array<{ net: string; pins: string[] }>;
+  mergedNetShorts: Array<{ candidateNet: string; baselineNets: string[]; pins: string[] }>;
+  splitNets: Array<{ baselineNet: string; candidateNets: string[]; pins: string[] }>;
+  unassignedPcbPads: string[];
+  ignoredRefs: string[];
+  note: 'pad_net_assignment_only_not_copper_continuity';
+}
+
 export interface PcbLiveAuditReport {
   ok: boolean;
   pcbUuid?: string;
@@ -312,6 +326,7 @@ export interface PcbLiveAuditReport {
     viaInPadCount: number;
     viaInPadRefs: string[];
   };
+  schematicPcbParity?: SchematicPcbParity;
   diagnostics: PcbAuditDiagnostic[];
   rawDiagnostics: {
     rawVsClean: Record<string, PcbRawCleanStat>;

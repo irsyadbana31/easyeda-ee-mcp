@@ -9,5 +9,6 @@ export * from './pcbBatchTypes.js';
 export * from './pcbBatchSchema.js';
 export * from './pcbAuditTypes.js';
 export * from './pcbAuditSchema.js';
+export * from './pinContract.js';
 export * from './schBatchTypes.js';
 export * from './schBatchSchema.js';

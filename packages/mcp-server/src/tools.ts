@@ -9,6 +9,7 @@ import {
   PcbDiffPairInputSchema,
   PcbKeepoutZoneInputSchema,
   PcbLiveGeometrySnapshotSchema,
+  PinContractSchema,
   SchBatchOpSchema,
   SchPostBatchHookSchema,
   SchematicBlueprintSchema,
@@ -18,6 +19,7 @@ import {
   type PcbBatchApplyResult,
   type PcbBatchOpResult,
   type PcbLiveGeometrySnapshot,
+  type PinContract,
   type SchBatchApplyResult,
   type SchBatchOpResult,
 } from '@easyeda-ee-mcp/shared';
@@ -25,10 +27,14 @@ import { IdempotencyJournal, auditLivePcb, computeStepHash } from '@easyeda-ee-m
 import { layoutSchematic, renderSchematicSvg } from '@easyeda-ee-mcp/ee-layout';
 import {
   auditLiveSchematic,
+  diffPadsNetlistAgainstPcbPads,
   diffPadsNetlists,
   formatVerificationReport,
+  runLivePinContractChecks,
   verifySchematic,
 } from '@easyeda-ee-mcp/ee-verifier';
+
+const VERIFIED_EASYEDA_VERSION = '4.1.128';
 import { BridgeError, type EasyEdaBridgeServer } from './bridgeServer.js';
 
 function jsonResult(data: unknown, isError: boolean = false) {
@@ -80,13 +86,32 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
           // Fall back to cached hello sessionInfo if extension/mock does not reply to status.get
         }
       }
+      const detectedVersion =
+        status.connected && typeof status.easyedaVersion === 'string' && status.easyedaVersion.trim()
+          ? status.easyedaVersion.trim()
+          : null;
+      const versionStatus: 'ok' | 'mismatch' | 'unknown' =
+        detectedVersion === null
+          ? 'unknown'
+          : detectedVersion === VERIFIED_EASYEDA_VERSION
+            ? 'ok'
+            : 'mismatch';
+      const versionWarning =
+        versionStatus === 'mismatch'
+          ? ` WARNING: detected EasyEDA Pro ${detectedVersion}, verified version is ${VERIFIED_EASYEDA_VERSION}; re-run dummy audit before touching production boards.`
+          : '';
       return jsonResult({
         ...status,
-        hint: status.connected
+        versionCheck: {
+          verified: VERIFIED_EASYEDA_VERSION,
+          detected: detectedVersion,
+          status: versionStatus,
+        },
+        hint: (status.connected
           ? 'Bridge is connected and ready.'
           : status.portConflictPort !== undefined
             ? `Port ${status.portConflictPort} is already owned by another easyeda-ee-mcp session; bound fallback ws://${status.host}:${status.port}. Offline EE & sidecar_* tools work normally in this session.`
-            : `Waiting for EasyEDA Pro extension on ws://${status.host}:${status.port}. Open EasyEDA Pro -> EE MCP Bridge -> Connect.`,
+            : `Waiting for EasyEDA Pro extension on ws://${status.host}:${status.port}. Open EasyEDA Pro -> EE MCP Bridge -> Connect.`) + versionWarning,
       });
     },
   );
@@ -100,11 +125,15 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
       inputSchema: {
         blueprint: SchematicBlueprintSchema,
         includeLayoutLint: z.boolean().optional(),
+        pinContracts: z.array(PinContractSchema).optional(),
       },
     },
-    async ({ blueprint, includeLayoutLint }) => {
+    async ({ blueprint, includeLayoutLint, pinContracts }) => {
       try {
-        const report = verifySchematic(blueprint, { includeLayoutLint });
+        const report = verifySchematic(blueprint, {
+          includeLayoutLint,
+          pinContracts: pinContracts as PinContract[] | undefined,
+        });
         return jsonResult({
           ...report,
           formatted: formatVerificationReport(report),
@@ -362,9 +391,10 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
         maxStubSoupRatio: z.number().min(0).max(1).optional(),
         baselineNetlist: z.string().optional(),
         candidateNetlist: z.string().optional(),
+        pinContracts: z.array(PinContractSchema).optional(),
       },
     },
-    async ({ snapshot, paper, maxStubSoupRatio, baselineNetlist, candidateNetlist }) => {
+    async ({ snapshot, paper, maxStubSoupRatio, baselineNetlist, candidateNetlist, pinContracts }) => {
       try {
         const targetSnapshot = snapshot
           ? (snapshot as LiveSchematicSnapshot)
@@ -373,11 +403,32 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
           paper,
           maxStubSoupRatio,
         });
+        const pinContractDiagnostics =
+          pinContracts && pinContracts.length > 0
+            ? runLivePinContractChecks(targetSnapshot.components, pinContracts as PinContract[])
+            : [];
         const netlistParity =
           baselineNetlist && candidateNetlist
             ? diffPadsNetlists(baselineNetlist, candidateNetlist)
             : undefined;
-        return jsonResult(netlistParity ? { ...report, netlistParity } : report);
+        const mergedDiagnostics =
+          pinContractDiagnostics.length > 0
+            ? [...report.diagnostics, ...pinContractDiagnostics]
+            : report.diagnostics;
+        const errorCount = mergedDiagnostics.filter((d) => d.severity === 'error').length;
+        const warningCount = mergedDiagnostics.filter((d) => d.severity === 'warning').length;
+        const infoCount = mergedDiagnostics.filter((d) => d.severity === 'info').length;
+        const pinContractHasError = pinContractDiagnostics.some((d) => d.severity === 'error');
+        return jsonResult({
+          ...report,
+          passed: report.passed && !pinContractHasError,
+          errorCount,
+          warningCount,
+          infoCount,
+          diagnostics: mergedDiagnostics,
+          ...(pinContractDiagnostics.length > 0 ? { pinContractDiagnostics } : {}),
+          ...(netlistParity ? { netlistParity } : {}),
+        });
       } catch (err) {
         return formatErrorResult(err);
       }
@@ -701,6 +752,8 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
         keepoutZones: z.array(PcbKeepoutZoneInputSchema).optional(),
         clearancePairs: z.array(PcbClearancePairInputSchema).optional(),
         diffPairs: z.array(PcbDiffPairInputSchema).optional(),
+        schematicNetlist: z.string().optional(),
+        ignoreParityRefs: z.array(z.string()).optional(),
       },
     },
     async ({
@@ -711,6 +764,8 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
       keepoutZones,
       clearancePairs,
       diffPairs,
+      schematicNetlist,
+      ignoreParityRefs,
     }) => {
       try {
         const targetSnapshot = snapshot
@@ -745,6 +800,20 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
           clearancePairs,
           diffPairs,
         });
+        if (schematicNetlist) {
+          const parityRes = diffPadsNetlistAgainstPcbPads(
+            schematicNetlist,
+            targetSnapshot.pads,
+            ignoreParityRefs,
+          );
+          const mergedDiags = [...report.diagnostics, ...parityRes.diagnostics];
+          return jsonResult({
+            ...report,
+            ok: !mergedDiags.some((d) => d.severity === 'error'),
+            schematicPcbParity: parityRes.parity,
+            diagnostics: mergedDiags,
+          });
+        }
         return jsonResult(report);
       } catch (err) {
         return formatErrorResult(err);

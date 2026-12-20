@@ -173,6 +173,92 @@ describe('MCP Server & WebSocket Bridge Integration', () => {
     expect(body.diffPairs[0].passed).toBe(true);
   });
 
+  it('reports ee_doctor versionCheck for 4.1.128, mismatch warning for 4.2.0, and unknown when disconnected', async () => {
+    const disconn = parseToolJson(await client.callTool({ name: 'ee_doctor', arguments: {} })) as {
+      versionCheck: { verified: string; detected: string | null; status: string };
+    };
+    expect(disconn.versionCheck).toEqual({
+      verified: '4.1.128',
+      detected: null,
+      status: 'unknown',
+    });
+
+    const ws = await connectMockEasyEda();
+    // Default mock hello sends easyedaVersion: '4.1.60' -> mismatch
+    const mismatch = parseToolJson(await client.callTool({ name: 'ee_doctor', arguments: {} })) as {
+      versionCheck: { verified: string; detected: string | null; status: string };
+      hint: string;
+    };
+    expect(mismatch.versionCheck).toEqual({
+      verified: '4.1.128',
+      detected: '4.1.60',
+      status: 'mismatch',
+    });
+    expect(mismatch.hint).toContain('WARNING');
+    ws.close();
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Connect with verified version 4.1.128 -> ok
+    const wsOk = new WebSocket(`ws://127.0.0.1:${boundPort}`);
+    await new Promise<void>((resolve, reject) => {
+      wsOk.once('open', () => resolve());
+      wsOk.once('error', reject);
+    });
+    wsOk.send(
+      JSON.stringify({
+        type: 'hello',
+        extensionVersion: '0.1.0',
+        easyedaVersion: '4.1.128',
+        documentType: 'pcb',
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    wsClient = wsOk;
+    const okRes = parseToolJson(await client.callTool({ name: 'ee_doctor', arguments: {} })) as {
+      versionCheck: { verified: string; detected: string | null; status: string };
+      hint: string;
+    };
+    expect(okRes.versionCheck).toEqual({
+      verified: '4.1.128',
+      detected: '4.1.128',
+      status: 'ok',
+    });
+    expect(okRes.hint).not.toContain('WARNING');
+  });
+
+  it('computes schematic .asc vs PCB pad net parity inside ee_audit_live_pcb', async () => {
+    const asc = ['*NET*', '*SIGNAL* +3V3', 'U1.1 C1.1', '*SIGNAL* GND', 'U1.2 C1.2', '*END*'].join('\n');
+    const res = await client.callTool({
+      name: 'ee_audit_live_pcb',
+      arguments: {
+        schematicNetlist: asc,
+        ignoreParityRefs: ['MH1'],
+        snapshot: {
+          pads: [
+            { componentRef: 'U1', padNumber: '1', net: '+3V3', layer: 'top', xMil: 100, yMil: 100, widthMil: 20, heightMil: 20, rotationDeg: 0, shape: 'rect' },
+            { componentRef: 'U1', padNumber: '2', net: 'GND', layer: 'top', xMil: 150, yMil: 100, widthMil: 20, heightMil: 20, rotationDeg: 0, shape: 'rect' },
+            { componentRef: 'C1', padNumber: '1', net: '+3V3', layer: 'top', xMil: 200, yMil: 100, widthMil: 20, heightMil: 20, rotationDeg: 0, shape: 'rect' },
+            { componentRef: 'C1', padNumber: '2', net: 'GND', layer: 'top', xMil: 250, yMil: 100, widthMil: 20, heightMil: 20, rotationDeg: 0, shape: 'rect' },
+            { componentRef: 'MH1', padNumber: '1', layer: 'multi', xMil: 50, yMil: 50, widthMil: 80, heightMil: 80, rotationDeg: 0, shape: 'circle', throughHole: true },
+          ],
+          silkTexts: [],
+          counts: { components: 3, pads: 5, silkTexts: 0, freeSilkTexts: 0, designatorSilkTexts: 0 },
+          warnings: [],
+        },
+      },
+    });
+    expect(res.isError).toBe(false);
+    const body = parseToolJson(res) as {
+      ok: boolean;
+      schematicPcbParity: { matched: boolean; ignoredRefs: string[]; unassignedPcbPads: string[]; note: string };
+    };
+    expect(body.ok).toBe(true);
+    expect(body.schematicPcbParity.matched).toBe(true);
+    expect(body.schematicPcbParity.ignoredRefs).toEqual(['MH1']);
+    expect(body.schematicPcbParity.unassignedPcbPads).toEqual([]);
+    expect(body.schematicPcbParity.note).toBe('pad_net_assignment_only_not_copper_continuity');
+  });
+
   it('forwards ee_batch_sch_ops over WS bridge and signals isError=true on failure', async () => {
     const ws = await connectMockEasyEda();
     ws.on('message', (raw) => {

@@ -1,4 +1,9 @@
-import type { NetlistParityDiff } from '@easyeda-ee-mcp/shared';
+import type {
+  NetlistParityDiff,
+  PcbAuditDiagnostic,
+  PcbLivePadGeometry,
+  SchematicPcbParity,
+} from '@easyeda-ee-mcp/shared';
 
 /**
  * Parse a PADS ASCII (.asc) netlist into a map of netName -> sorted unique pin tokens ("U1.1", "R2.2").
@@ -154,5 +159,105 @@ export function diffPadsNetlists(
     extraConnections,
     mergedNetShorts,
     splitNets,
+  };
+}
+
+/**
+ * Compare a PADS ASCII (.asc) schematic netlist against live PCB pad net assignments.
+ * Reuses `parsePadsNetlist` and `diffPadsNetlists` directly; verifies pad net assignment only
+ * (NOT physical copper continuity, which remains PCB DRC's job).
+ */
+export function diffPadsNetlistAgainstPcbPads(
+  schematicAsc: string,
+  pcbPads: readonly PcbLivePadGeometry[],
+  ignoreParityRefs: readonly string[] = [],
+): { parity: SchematicPcbParity; diagnostics: PcbAuditDiagnostic[] } {
+  const ignoreSet = new Set(ignoreParityRefs.map((r) => r.trim().toUpperCase()).filter(Boolean));
+  const pcbNets = new Map<string, Set<string>>();
+  const unassignedPcbPads: string[] = [];
+
+  for (const pad of pcbPads) {
+    const refU = pad.componentRef.trim().toUpperCase();
+    if (ignoreSet.has(refU)) continue;
+    const token = `${refU}.${pad.padNumber.trim().toUpperCase()}`;
+    const net = pad.net?.trim();
+    if (!net) {
+      unassignedPcbPads.push(token);
+      continue;
+    }
+    let bucket = pcbNets.get(net);
+    if (!bucket) {
+      bucket = new Set();
+      pcbNets.set(net, bucket);
+    }
+    bucket.add(token);
+  }
+
+  // Synthesize minimal PADS netlist block from PCB pad assignments to reuse diffPadsNetlists
+  const synthLines: string[] = ['*NET*'];
+  for (const [netName, pins] of pcbNets.entries()) {
+    synthLines.push(`*SIGNAL* ${netName}`);
+    synthLines.push(Array.from(pins).sort().join(' '));
+  }
+  synthLines.push('*END*');
+
+  // Filter ignored refs out of schematic netlist cleanly before diffing
+  const rawBaseNets = parsePadsNetlist(schematicAsc);
+  const filteredBaseLines: string[] = ['*NET*'];
+  for (const [netName, pins] of rawBaseNets.entries()) {
+    const kept = pins.filter((tok) => {
+      const refPart = tok.split('.')[0]?.toUpperCase() ?? '';
+      return !ignoreSet.has(refPart);
+    });
+    if (kept.length > 0) {
+      filteredBaseLines.push(`*SIGNAL* ${netName}`);
+      filteredBaseLines.push(kept.join(' '));
+    }
+  }
+  filteredBaseLines.push('*END*');
+
+  const diff = diffPadsNetlists(filteredBaseLines.join('\n'), synthLines.join('\n'));
+  const diagnostics: PcbAuditDiagnostic[] = [];
+
+  if (diff.mergedNetShorts.length > 0) {
+    diagnostics.push({
+      code: 'PCB_SCH_NETLIST_SHORT',
+      severity: 'error',
+      message: `${diff.mergedNetShorts.length} schematic net group(s) merged into a single PCB pad net.`,
+      nets: diff.mergedNetShorts.flatMap((m) => [m.candidateNet, ...m.baselineNets]),
+    });
+  }
+  if (diff.splitNets.length > 0) {
+    diagnostics.push({
+      code: 'PCB_SCH_NETLIST_SPLIT',
+      severity: 'error',
+      message: `${diff.splitNets.length} schematic net(s) split across multiple PCB pad nets.`,
+      nets: diff.splitNets.map((s) => s.baselineNet),
+    });
+  }
+  if (diff.missingConnections.length > 0 || diff.extraConnections.length > 0) {
+    const missCount = diff.missingConnections.reduce((acc, m) => acc + m.pins.length, 0);
+    const extraCount = diff.extraConnections.reduce((acc, e) => acc + e.pins.length, 0);
+    diagnostics.push({
+      code: 'PCB_SCH_NETLIST_MISMATCH',
+      severity: 'error',
+      message: `Schematic .asc vs PCB pad net mismatch: ${missCount} missing pin(s), ${extraCount} extra pin(s) (pad_net_assignment_only_not_copper_continuity).`,
+      nets: Array.from(
+        new Set([
+          ...diff.missingConnections.map((m) => m.net),
+          ...diff.extraConnections.map((e) => e.net),
+        ]),
+      ),
+    });
+  }
+
+  return {
+    parity: {
+      ...diff,
+      unassignedPcbPads: unassignedPcbPads.sort(),
+      ignoredRefs: Array.from(ignoreSet).sort(),
+      note: 'pad_net_assignment_only_not_copper_continuity',
+    },
+    diagnostics,
   };
 }
