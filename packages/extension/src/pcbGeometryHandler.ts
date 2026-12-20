@@ -742,16 +742,32 @@ export async function handleReadPcbGeometry(
     warnings.push('PCB_PrimitiveComponent.getAll unavailable');
   }
 
-  // Pads
+  // Pads (resolve real component designators via ParentComponentPrimitiveId + per-component upgrade)
   const pads: PcbLivePadGeometry[] = [];
-  const seenPadIds = new Set<string>();
+  const padById = new Map<string, PcbLivePadGeometry>();
   let rawPadCount = 0;
   let skippedPadCount = 0;
+  let resolvedByParentState = 0;
+  let resolvedByCompApi = 0;
 
-  const pushRawPad = (rawPad: unknown, fallbackCompRef?: string, fallbackCompLayer?: 'top' | 'bottom', idx = 0) => {
+  const pushRawPad = (
+    rawPad: unknown,
+    fallbackCompRef?: string,
+    fallbackCompLayer?: 'top' | 'bottom',
+    idx = 0,
+  ) => {
     rawPadCount++;
     const id = extractPrimitiveId(rawPad);
-    if (id && seenPadIds.has(id)) {
+    if (id && padById.has(id)) {
+      // Upgrade previously inserted FREE_PAD_* entry if per-component lookup reveals real designator
+      const existing = padById.get(id)!;
+      if (fallbackCompRef && existing.componentRef.startsWith('FREE_PAD_')) {
+        existing.componentRef = fallbackCompRef;
+        if (!existing.throughHole && existing.layer !== 'multi' && fallbackCompLayer) {
+          existing.layer = fallbackCompLayer;
+        }
+        resolvedByCompApi++;
+      }
       skippedPadCount++;
       return;
     }
@@ -769,18 +785,25 @@ export async function handleReadPcbGeometry(
       return;
     }
 
+    // EasyEDA Pro IPCB_PrimitiveComponentPad exposes getState_ParentComponentPrimitiveId()
     const parentIdRaw =
+      safeReadState(rawPad, 'ParentComponentPrimitiveId') ??
       safeReadState(rawPad, 'ComponentPrimitiveId') ??
       safeReadState(rawPad, 'ParentPrimitiveId') ??
       safeReadState(rawPad, 'FootprintPrimitiveId');
     const parentId = typeof parentIdRaw === 'string' ? parentIdRaw : undefined;
     const directRefRaw =
       safeReadState(rawPad, 'ComponentDesignator') ?? safeReadState(rawPad, 'Designator');
+    const refFromDirect =
+      typeof directRefRaw === 'string' && directRefRaw.trim() ? directRefRaw.trim() : undefined;
+    const refFromParent = parentId ? compIdToRef.get(parentId) : undefined;
+    if (refFromDirect || refFromParent) {
+      resolvedByParentState++;
+    } else if (fallbackCompRef) {
+      resolvedByCompApi++;
+    }
     const componentRef =
-      (typeof directRefRaw === 'string' && directRefRaw.trim()) ||
-      (parentId && compIdToRef.get(parentId)) ||
-      fallbackCompRef ||
-      `FREE_PAD_${id ?? idx + 1}`;
+      refFromDirect || refFromParent || fallbackCompRef || `FREE_PAD_${id ?? idx + 1}`;
 
     const padNumRaw =
       safeReadState(rawPad, 'PadNumber') ??
@@ -806,8 +829,7 @@ export async function handleReadPcbGeometry(
     const hasPasteRaw = safeReadState(rawPad, 'HasPaste');
     const isThermalRaw = safeReadState(rawPad, 'IsThermalPad');
 
-    if (id) seenPadIds.add(id);
-    pads.push({
+    const padEntry: PcbLivePadGeometry = {
       ...(id ? { id } : {}),
       componentRef,
       padNumber,
@@ -823,7 +845,9 @@ export async function handleReadPcbGeometry(
       ...(typeof isThermalRaw === 'boolean' ? { isThermalPad: isThermalRaw } : {}),
       ...(pasteExpRaw !== undefined ? { pasteExpansionMil: pasteExpRaw } : {}),
       ...(typeof hasPasteRaw === 'boolean' ? { hasPaste: hasPasteRaw } : {}),
-    });
+    };
+    if (id) padById.set(id, padEntry);
+    pads.push(padEntry);
   };
 
   if (apiProbes.pcb_PrimitivePad) {
@@ -833,16 +857,33 @@ export async function handleReadPcbGeometry(
     warnings.push('PCB_PrimitivePad.getAll unavailable');
   }
 
+  // Per-component lookup upgrades FREE_PAD_* entries via getAllPadsByPrimitiveId() or comp.getAllPins()
   const getCompPads = eda.pcb_PrimitiveComponent?.getAllPadsByPrimitiveId;
-  if (typeof getCompPads === 'function') {
-    for (const c of rawComps) {
-      const cid = extractPrimitiveId(c);
-      if (!cid) continue;
-      const compPads = (await getCompPads.call(eda.pcb_PrimitiveComponent, cid).catch(() => [])) ?? [];
-      const ref = compIdToRef.get(cid);
-      const layer = compIdToLayer.get(cid);
-      compPads.forEach((p, i) => pushRawPad(p, ref, layer, i));
+  for (const c of rawComps) {
+    const cid = extractPrimitiveId(c);
+    const ref = cid ? compIdToRef.get(cid) : undefined;
+    const layer = cid ? compIdToLayer.get(cid) : undefined;
+    let compPads: unknown[] = [];
+    if (cid && typeof getCompPads === 'function') {
+      compPads = (await getCompPads.call(eda.pcb_PrimitiveComponent, cid).catch(() => [])) ?? [];
     }
+    if (
+      compPads.length === 0 &&
+      c &&
+      typeof c === 'object' &&
+      typeof (c as { getAllPins?: () => Promise<unknown[]> }).getAllPins === 'function'
+    ) {
+      compPads =
+        (await (c as { getAllPins: () => Promise<unknown[]> }).getAllPins().catch(() => [])) ?? [];
+    }
+    compPads.forEach((p, i) => pushRawPad(p, ref, layer, i));
+  }
+
+  const unresolvedFreePads = pads.filter((p) => p.componentRef.startsWith('FREE_PAD_')).length;
+  if (pads.length > 0) {
+    notes.push(
+      `padRefResolution: state=${resolvedByParentState}, compApi=${resolvedByCompApi}, unresolved=${unresolvedFreePads}`,
+    );
   }
   rawVsClean.pads = { raw: rawPadCount, kept: pads.length, skipped: skippedPadCount };
 

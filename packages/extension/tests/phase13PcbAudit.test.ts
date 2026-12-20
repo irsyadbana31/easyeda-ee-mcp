@@ -498,4 +498,68 @@ describe('Phase 13.1.1 — EasyEDA Pro Y-UP R-rect outline & coordinate_frame_mi
     expect(report.diagnostics.some((d) => d.code === 'PCB_COORDINATE_FRAME_MISMATCH')).toBe(true);
     expect(report.diagnostics.some((d) => d.code === 'PCB_PAD_OUTSIDE_OUTLINE')).toBe(false);
   });
+
+  it('7. resolves PCB pad designators via getState_ParentComponentPrimitiveId and upgrades FREE_PAD_* via comp APIs', async () => {
+    const padDirect = {
+      getState_PrimitiveId: () => 'pad-u1-1',
+      getState_ParentComponentPrimitiveId: () => 'comp-u1',
+      getState_PadNumber: () => '1',
+      getState_Net: () => '+3V3',
+      getState_Layer: () => 1,
+      getState_X: () => 100,
+      getState_Y: () => 100,
+      getState_Pad: () => ['RECT', 20, 20],
+    };
+    const padWithoutParent = {
+      getState_PrimitiveId: () => 'pad-c1-1',
+      getState_PadNumber: () => '1',
+      getState_Net: () => '+3V3',
+      getState_Layer: () => 1,
+      getState_X: () => 200,
+      getState_Y: () => 100,
+      getState_Pad: () => ['RECT', 20, 20],
+    };
+    const padForGetAllPins = {
+      getState_PrimitiveId: () => 'pad-r1-2',
+      getState_PadNumber: () => '2',
+      getState_Net: () => 'GND',
+      getState_Layer: () => 2,
+      getState_X: () => 300,
+      getState_Y: () => 100,
+      getState_Pad: () => ['RECT', 20, 20],
+    };
+
+    const eda: EdaRuntime = {
+      dmt_SelectControl: { getCurrentDocumentInfo: async () => ({ documentType: 3, uuid: 'pcb-refs' }) },
+      pcb_PrimitiveComponent: {
+        getAll: async () => [
+          { getState_PrimitiveId: () => 'comp-u1', getState_Designator: () => 'U1', getState_Layer: () => 1 },
+          { getState_PrimitiveId: () => 'comp-c1', getState_Designator: () => 'C1', getState_Layer: () => 1 },
+          {
+            getState_PrimitiveId: () => 'comp-r1',
+            getState_Designator: () => 'R1',
+            getState_Layer: () => 2,
+            getAllPins: async () => [padForGetAllPins],
+          },
+        ],
+        getAllPadsByPrimitiveId: async (cid: string) => {
+          if (cid === 'comp-c1') return [padWithoutParent];
+          return [];
+        },
+      },
+      pcb_PrimitivePad: { getAll: async () => [padDirect, padWithoutParent, padForGetAllPins] },
+      pcb_PrimitiveString: { getAll: async () => [] },
+      pcb_PrimitiveLine: { getAll: async () => [] },
+      pcb_PrimitivePour: { getAll: async () => [] },
+    };
+
+    const geom = (await handleBridgeRequest(eda, 'pcb.read_geometry')) as PcbLiveGeometrySnapshot;
+    expect(geom.pads).toHaveLength(3); // upgraded in place, NOT duplicated
+    expect(geom.pads.map((p) => `${p.componentRef}.${p.padNumber}`).sort()).toEqual([
+      'C1.1',
+      'R1.2',
+      'U1.1',
+    ]);
+    expect(geom.rawDiagnostics?.notes.some((n) => n.includes('unresolved=0'))).toBe(true);
+  });
 });

@@ -176,8 +176,10 @@ export function diffPadsNetlistAgainstPcbPads(
   const pcbNets = new Map<string, Set<string>>();
   const unassignedPcbPads: string[] = [];
 
+  let freePadCount = 0;
   for (const pad of pcbPads) {
     const refU = pad.componentRef.trim().toUpperCase();
+    if (refU.startsWith('FREE_PAD_')) freePadCount++;
     if (ignoreSet.has(refU)) continue;
     const token = `${refU}.${pad.padNumber.trim().toUpperCase()}`;
     const net = pad.net?.trim();
@@ -238,10 +240,14 @@ export function diffPadsNetlistAgainstPcbPads(
   if (diff.missingConnections.length > 0 || diff.extraConnections.length > 0) {
     const missCount = diff.missingConnections.reduce((acc, m) => acc + m.pins.length, 0);
     const extraCount = diff.extraConnections.reduce((acc, e) => acc + e.pins.length, 0);
+    const freeNote =
+      freePadCount > 0
+        ? `; pad_refs_unresolved: ${freePadCount} FREE_PAD_* pad(s) lacked component designators`
+        : '';
     diagnostics.push({
       code: 'PCB_SCH_NETLIST_MISMATCH',
       severity: 'error',
-      message: `Schematic .asc vs PCB pad net mismatch: ${missCount} missing pin(s), ${extraCount} extra pin(s) (pad_net_assignment_only_not_copper_continuity).`,
+      message: `Schematic .asc vs PCB pad net mismatch: ${missCount} missing pin(s), ${extraCount} extra pin(s) (pad_net_assignment_only_not_copper_continuity${freeNote}).`,
       nets: Array.from(
         new Set([
           ...diff.missingConnections.map((m) => m.net),
