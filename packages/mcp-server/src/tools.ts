@@ -23,7 +23,15 @@ import {
   type SchBatchApplyResult,
   type SchBatchOpResult,
 } from '@easyeda-ee-mcp/shared';
-import { IdempotencyJournal, auditLivePcb, computeStepHash } from '@easyeda-ee-mcp/sidecar';
+import {
+  IdempotencyJournal,
+  auditLivePcb,
+  buildExportBundle,
+  computeStepHash,
+  verifyEproSaveOnDisk,
+  type ExportBundleFormat,
+  type LiveExportPayload,
+} from '@easyeda-ee-mcp/sidecar';
 import { layoutSchematic, renderSchematicSvg } from '@easyeda-ee-mcp/ee-layout';
 import {
   auditLiveSchematic,
@@ -74,9 +82,11 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
     {
       description:
         'Check EasyEDA Pro WebSocket bridge connection status, active project, document type, and setup instructions.',
-      inputSchema: {},
+      inputSchema: {
+        eproPath: z.string().min(1).optional(),
+      },
     },
-    async () => {
+    async ({ eproPath }) => {
       let status = bridge.getStatus();
       if (status.connected) {
         try {
@@ -100,6 +110,7 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
         versionStatus === 'mismatch'
           ? ` WARNING: detected EasyEDA Pro ${detectedVersion}, verified version is ${VERIFIED_EASYEDA_VERSION}; re-run dummy audit before touching production boards.`
           : '';
+      const eproDiskState = eproPath ? verifyEproSaveOnDisk(eproPath) : undefined;
       return jsonResult({
         ...status,
         versionCheck: {
@@ -107,6 +118,7 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
           detected: detectedVersion,
           status: versionStatus,
         },
+        ...(eproDiskState ? { eproDiskState } : {}),
         hint: (status.connected
           ? 'Bridge is connected and ready.'
           : status.portConflictPort !== undefined
@@ -440,42 +452,46 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
     'ee_batch_pcb_ops',
     {
       description:
-        'Execute up to 1000 PCB operations (move_component, delete_primitives, add_track, add_via, add_text, modify_text, list_teardrops, delete_teardrops, drc, plus post-batch hooks rebuild_pours/save) in a single transactional batch inside EasyEDA Pro with optional JSONL IdempotencyJournal resume, post-batch hooks outside rollback scope, and automatic rollback on failure.',
+        'Execute up to 1000 PCB operations (move_component, swap_bom_code, replace_footprint with pinRemap, cleanup_silk with clearance check, delete_primitives, add_track, add_via, add_text, modify_text, list_teardrops, delete_teardrops, drc, plus dryRun, optional .epro disk SHA-256 verification, and post-batch hooks rebuild_pours/save) in a single transactional batch inside EasyEDA Pro with optional JSONL IdempotencyJournal resume, post-batch hooks outside rollback scope, and automatic rollback on failure.',
       inputSchema: {
         ops: z.array(PcbBatchOpSchema).min(1).max(1000),
         confirmWrite: z.boolean(),
+        dryRun: z.boolean().optional(),
         stopOnError: z.boolean().optional(),
         rollbackOnError: z.boolean().optional(),
         onSuccess: z.array(z.enum(['rebuild_pours', 'save'])).optional(),
         journalPath: z.string().min(1).optional(),
         boardUuid: z.string().min(1).optional(),
         batchId: z.string().min(1).optional(),
+        eproPath: z.string().min(1).optional(),
       },
     },
     async ({
       ops,
       confirmWrite,
+      dryRun,
       stopOnError,
       rollbackOnError,
       onSuccess,
       journalPath,
       boardUuid,
       batchId,
+      eproPath,
     }) => {
       try {
-        if (!confirmWrite) {
+        if (!dryRun && !confirmWrite) {
           return jsonResult(
             {
               ok: false,
               applied: false,
               reason: 'CONFIRM_WRITE_REQUIRED',
-              message: 'Set confirmWrite=true to execute ee_batch_pcb_ops.',
+              message: 'Set confirmWrite=true to execute ee_batch_pcb_ops (or dryRun=true to validate without writing).',
             },
             true,
           );
         }
 
-        const useJournal = Boolean(journalPath && boardUuid);
+        const useJournal = Boolean(!dryRun && journalPath && boardUuid);
         const journal = useJournal ? new IdempotencyJournal(journalPath!) : null;
         const prefix = batchId ?? 'pcb-batch';
 
@@ -519,16 +535,29 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
           return jsonResult(allSkipped);
         }
 
+        const eproBefore = !dryRun && eproPath ? verifyEproSaveOnDisk(eproPath) : undefined;
         const remote = (await bridge.request(
           'pcb.batch_apply',
           {
             ops: pendingOps,
+            ...(dryRun ? { dryRun: true } : {}),
             stopOnError: stopOnError ?? true,
             rollbackOnError: rollbackOnError ?? true,
             ...(onSuccess && onSuccess.length > 0 ? { onSuccess } : {}),
           },
           120_000,
         )) as PcbBatchApplyResult;
+        const eproAfter = !dryRun && eproPath ? verifyEproSaveOnDisk(eproPath) : undefined;
+        const eproVerification =
+          eproBefore && eproAfter
+            ? {
+                before: eproBefore,
+                after: eproAfter,
+                changed:
+                  Boolean(eproBefore.sha256 && eproAfter.sha256) &&
+                  eproBefore.sha256 !== eproAfter.sha256,
+              }
+            : undefined;
 
         if (journal && boardUuid) {
           const shouldCommitOk = remote.ok || (rollbackOnError === false && remote.rolledBackCount === 0);
@@ -548,6 +577,7 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
         );
         const finalReport: PcbBatchApplyResult = {
           ...remote,
+          ...(eproVerification ? { eproVerification } : {}),
           totalOps: ops.length,
           skippedCount: skippedResults.length,
           results: mergedResults,
@@ -815,6 +845,105 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
           });
         }
         return jsonResult(report);
+      } catch (err) {
+        return formatErrorResult(err);
+      }
+    },
+  );
+
+  // 19. ee_export_bundle
+  server.registerTool(
+    'ee_export_bundle',
+    {
+      description:
+        'Export and verify a JLCPCB fabrication bundle in one call (Gerber, BOM, PnP, netlist, PDF diagnosis), generate JLC-ready bom_jlc.csv & cpl_jlc.csv, compute SHA-256 manifest, diff against an optional baseline directory, and verify .epro / companion board hashes.',
+      inputSchema: {
+        outputDir: z.string().min(1),
+        source: z.enum(['live', 'existing_dir']).optional(),
+        sourceDir: z.string().min(1).optional(),
+        formats: z.array(z.enum(['gerber', 'bom', 'pnp', 'netlist', 'pdf'])).optional(),
+        layerCount: z.union([z.literal(2), z.literal(4)]).optional(),
+        generateJlcCsv: z.boolean().optional(),
+        baselineDir: z.string().min(1).optional(),
+        eproPath: z.string().min(1).optional(),
+        expectedEproSha256: z.string().min(1).optional(),
+        boardBHashCheck: z
+          .object({
+            filePath: z.string().min(1),
+            expectedSha256: z.string().min(1),
+          })
+          .optional(),
+      },
+    },
+    async ({
+      outputDir,
+      source,
+      sourceDir,
+      formats,
+      layerCount,
+      generateJlcCsv,
+      baselineDir,
+      eproPath,
+      expectedEproSha256,
+      boardBHashCheck,
+    }) => {
+      try {
+        const mode = source ?? (sourceDir ? 'existing_dir' : 'live');
+        const payloads: LiveExportPayload[] = [];
+
+        if (mode === 'live') {
+          const requestedFormats: ExportBundleFormat[] =
+            formats && formats.length > 0 ? formats : ['gerber', 'bom', 'pnp', 'netlist', 'pdf'];
+          for (const fmt of requestedFormats) {
+            try {
+              const res = (await bridge.request('export.fab', { format: fmt }, 60_000)) as Record<
+                string,
+                unknown
+              >;
+              payloads.push({
+                format: fmt,
+                fileName: typeof res.fileName === 'string' ? res.fileName : undefined,
+                base64: typeof res.base64 === 'string' ? res.base64 : undefined,
+                text: typeof res.text === 'string' ? res.text : undefined,
+                csv: typeof res.csv === 'string' ? res.csv : undefined,
+                exported: typeof res.exported === 'boolean' ? res.exported : undefined,
+                apiPresent:
+                  res.apiPresent && typeof res.apiPresent === 'object'
+                    ? (res.apiPresent as Record<string, boolean>)
+                    : undefined,
+                error: typeof res.error === 'string' ? res.error : undefined,
+                hint: typeof res.hint === 'string' ? res.hint : undefined,
+              });
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              if (fmt === 'pdf') {
+                payloads.push({
+                  format: 'pdf',
+                  exported: false,
+                  error: msg,
+                  hint: 'Export PDF manually via EasyEDA Pro GUI (File -> Export -> PDF) if native getPdfFile fails on 4.1.128.',
+                });
+              } else {
+                payloads.push({ format: fmt, error: msg });
+              }
+            }
+          }
+        }
+
+        const report = buildExportBundle({
+          outputDir,
+          source: mode,
+          sourceDir,
+          payloads,
+          layerCount,
+          generateJlcCsv,
+          baselineDir,
+          eproPath,
+          expectedEproSha256,
+          boardBHashCheck,
+        });
+
+        return jsonResult(report, !report.ok);
       } catch (err) {
         return formatErrorResult(err);
       }

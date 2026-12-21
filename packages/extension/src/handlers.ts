@@ -5,8 +5,10 @@ import {
   ensureActiveSchematicPage,
   getEditorStatus,
   normalizeComponent,
+  safeReadState,
   serializeExportFile,
   summarizeCheckResult,
+  trySaveDocument,
 } from './edaHelpers.js';
 import { handlePcbBatchApply } from './pcbBatchHandler.js';
 import { handleReadPcbGeometry } from './pcbGeometryHandler.js';
@@ -93,32 +95,14 @@ export async function handleBridgeRequest(
       return { ...summarizeCheckResult(result), result };
     }
 
-    case 'document.save': {
-      const status = await getEditorStatus(eda);
-      if (status.documentType === 'pcb' && eda.dmt_Pcb?.save) {
-        const saved = await eda.dmt_Pcb.save();
-        return { saved, documentType: 'pcb' };
-      }
-      if (status.documentType === 'schematic' && eda.dmt_Schematic?.save) {
-        const saved = await eda.dmt_Schematic.save();
-        return { saved, documentType: 'schematic' };
-      }
-      if (eda.dmt_Schematic?.save) {
-        const saved = await eda.dmt_Schematic.save();
-        return { saved, documentType: 'schematic' };
-      }
-      if (eda.dmt_Pcb?.save) {
-        const saved = await eda.dmt_Pcb.save();
-        return { saved, documentType: 'pcb' };
-      }
-      throw new Error('EasyEDA document save API unavailable');
-    }
+    case 'document.save':
+      return trySaveDocument(eda);
 
     case 'export.fab': {
       const format = String(params?.format ?? 'gerber');
       if (format === 'bom' || format === 'netlist' || format === 'pdf') {
         await ensureActiveSchematicPage(eda);
-      } else if (format === 'gerber') {
+      } else if (format === 'gerber' || format === 'pnp') {
         await ensureActivePcbDocument(eda);
       }
       if (format === 'bom') {
@@ -155,17 +139,99 @@ export async function handleBridgeRequest(
         }
         throw new Error('Export format "bom" API unavailable');
       }
+      if (format === 'pnp') {
+        const pnpFn =
+          eda.pcb_ManufactureData?.getPickAndPlaceFile?.bind(eda.pcb_ManufactureData) ??
+          eda.pcb_ManufactureData?.getCoordinateFile?.bind(eda.pcb_ManufactureData);
+        if (pnpFn) {
+          try {
+            const raw = await pnpFn();
+            const serialized = await serializeExportFile(raw, 'pnp');
+            if (
+              (typeof serialized.text === 'string' && serialized.text.trim().length > 0) ||
+              (typeof serialized.sizeBytes === 'number' && serialized.sizeBytes > 0)
+            ) {
+              return { format, ...serialized };
+            }
+          } catch {
+            // Fall through to pcb_PrimitiveComponent fallback
+          }
+        }
+        if (eda.pcb_PrimitiveComponent?.getAll) {
+          const rawComps = await eda.pcb_PrimitiveComponent.getAll();
+          const rows: string[] = [];
+          for (const c of rawComps) {
+            const des = safeReadState(c, 'Designator');
+            if (typeof des !== 'string' || !des.trim()) continue;
+            const rawX = safeReadState(c, 'X');
+            const rawY = safeReadState(c, 'Y');
+            const rawRot = safeReadState(c, 'Rotation');
+            const rawLayer = safeReadState(c, 'Layer');
+            const xMm = (typeof rawX === 'number' ? rawX : 0) * 0.0254;
+            const yMm = (typeof rawY === 'number' ? rawY : 0) * 0.0254;
+            const rot = typeof rawRot === 'number' ? rawRot : 0;
+            const layer = rawLayer === 2 || String(rawLayer).toLowerCase().includes('bot') ? 'Bottom' : 'Top';
+            rows.push(
+              `"${des.trim().replace(/"/g, '""')}",${xMm.toFixed(4)},${yMm.toFixed(4)},${layer},${rot.toFixed(2)}`,
+            );
+          }
+          return {
+            format,
+            source: 'pcb_components_fallback',
+            rowCount: rows.length,
+            csv: ['Designator,Mid X,Mid Y,Layer,Rotation', ...rows].join('\n'),
+          };
+        }
+        throw new Error('Export format "pnp" API unavailable');
+      }
       if (format === 'netlist' && eda.sch_ManufactureData?.getNetlistFile) {
         return {
           format,
           ...(await serializeExportFile(await eda.sch_ManufactureData.getNetlistFile(), 'netlist')),
         };
       }
-      if (format === 'pdf' && eda.sch_ManufactureData?.getPdfFile) {
-        return {
-          format,
-          ...(await serializeExportFile(await eda.sch_ManufactureData.getPdfFile(), 'pdf')),
+      if (format === 'pdf') {
+        const apiPresent = {
+          sch_ManufactureData: Boolean(eda.sch_ManufactureData),
+          getPdfFile: typeof eda.sch_ManufactureData?.getPdfFile === 'function',
         };
+        if (!apiPresent.getPdfFile) {
+          return {
+            format: 'pdf',
+            exported: false,
+            apiPresent,
+            error: 'sch_ManufactureData.getPdfFile is unavailable on this runtime',
+            hint: 'Export PDF manually via EasyEDA Pro GUI (File -> Export -> PDF) if native getPdfFile fails on 4.1.128.',
+          };
+        }
+        try {
+          const serialized = await serializeExportFile(
+            await eda.sch_ManufactureData!.getPdfFile!(),
+            'pdf',
+          );
+          const hasData =
+            (typeof serialized.base64 === 'string' && serialized.base64.length > 0) ||
+            (typeof serialized.sizeBytes === 'number' && serialized.sizeBytes > 0) ||
+            (typeof serialized.text === 'string' && serialized.text.trim().length > 0);
+          if (!hasData) {
+            return {
+              format: 'pdf',
+              exported: false,
+              apiPresent,
+              error: 'sch_ManufactureData.getPdfFile returned empty payload',
+              hint: 'Export PDF manually via EasyEDA Pro GUI (File -> Export -> PDF) if native getPdfFile fails on 4.1.128.',
+            };
+          }
+          return { format, exported: true, ...serialized };
+        } catch (err) {
+          return {
+            format: 'pdf',
+            exported: false,
+            apiPresent,
+            error: err instanceof Error ? err.message : String(err),
+            hint: 'Export PDF manually via EasyEDA Pro GUI (File -> Export -> PDF) if native getPdfFile fails on 4.1.128.',
+          };
+        }
       }
       if (format === 'gerber' && eda.pcb_ManufactureData?.getGerberFile) {
         return {

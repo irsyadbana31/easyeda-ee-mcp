@@ -163,6 +163,31 @@ export function diffPadsNetlists(
 }
 
 /**
+ * Expand a compound pad token (e.g. "A1_B12", "A4/B9", "A1+B12", "A1,B12") ONLY when
+ * the raw token is absent from the counterpart ref's pin set AND every split sub-token
+ * IS present in the counterpart ref's pin set (fail-closed — never masks real mismatches).
+ */
+function expandCompoundPin(
+  refU: string,
+  padNumU: string,
+  counterpartPinsForRef: Set<string> | undefined,
+  expandedLog: Set<string>,
+): string[] {
+  if (!counterpartPinsForRef || !/[_/+,]/.test(padNumU)) {
+    return [padNumU];
+  }
+  if (counterpartPinsForRef.has(padNumU)) {
+    return [padNumU];
+  }
+  const parts = padNumU.split(/[_/+,]+/).map((p) => p.trim()).filter(Boolean);
+  if (parts.length > 1 && parts.every((p) => counterpartPinsForRef.has(p))) {
+    expandedLog.add(`${refU}.${padNumU}->[${parts.join(',')}]`);
+    return parts;
+  }
+  return [padNumU];
+}
+
+/**
  * Compare a PADS ASCII (.asc) schematic netlist against live PCB pad net assignments.
  * Reuses `parsePadsNetlist` and `diffPadsNetlists` directly; verifies pad net assignment only
  * (NOT physical copper continuity, which remains PCB DRC's job).
@@ -175,16 +200,52 @@ export function diffPadsNetlistAgainstPcbPads(
   const ignoreSet = new Set(ignoreParityRefs.map((r) => r.trim().toUpperCase()).filter(Boolean));
   const pcbNets = new Map<string, Set<string>>();
   const unassignedPcbPads: string[] = [];
+  const expandedLog = new Set<string>();
+
+  const rawBaseNets = parsePadsNetlist(schematicAsc);
+  const schPinsByRef = new Map<string, Set<string>>();
+  for (const pins of rawBaseNets.values()) {
+    for (const tok of pins) {
+      const dot = tok.indexOf('.');
+      if (dot <= 0) continue;
+      const refU = tok.slice(0, dot).trim().toUpperCase();
+      const pinU = tok.slice(dot + 1).trim().toUpperCase();
+      if (ignoreSet.has(refU) || !pinU) continue;
+      let s = schPinsByRef.get(refU);
+      if (!s) {
+        s = new Set();
+        schPinsByRef.set(refU, s);
+      }
+      s.add(pinU);
+    }
+  }
+
+  const pcbPinsByRef = new Map<string, Set<string>>();
+  for (const pad of pcbPads) {
+    const refU = pad.componentRef.trim().toUpperCase();
+    if (ignoreSet.has(refU)) continue;
+    const pinU = pad.padNumber.trim().toUpperCase();
+    if (!pinU) continue;
+    let s = pcbPinsByRef.get(refU);
+    if (!s) {
+      s = new Set();
+      pcbPinsByRef.set(refU, s);
+    }
+    s.add(pinU);
+  }
 
   let freePadCount = 0;
   for (const pad of pcbPads) {
     const refU = pad.componentRef.trim().toUpperCase();
     if (refU.startsWith('FREE_PAD_')) freePadCount++;
     if (ignoreSet.has(refU)) continue;
-    const token = `${refU}.${pad.padNumber.trim().toUpperCase()}`;
+    const pinU = pad.padNumber.trim().toUpperCase();
+    const expandedPins = expandCompoundPin(refU, pinU, schPinsByRef.get(refU), expandedLog);
     const net = pad.net?.trim();
     if (!net) {
-      unassignedPcbPads.push(token);
+      for (const ep of expandedPins) {
+        unassignedPcbPads.push(`${refU}.${ep}`);
+      }
       continue;
     }
     let bucket = pcbNets.get(net);
@@ -192,7 +253,9 @@ export function diffPadsNetlistAgainstPcbPads(
       bucket = new Set();
       pcbNets.set(net, bucket);
     }
-    bucket.add(token);
+    for (const ep of expandedPins) {
+      bucket.add(`${refU}.${ep}`);
+    }
   }
 
   // Synthesize minimal PADS netlist block from PCB pad assignments to reuse diffPadsNetlists
@@ -203,17 +266,27 @@ export function diffPadsNetlistAgainstPcbPads(
   }
   synthLines.push('*END*');
 
-  // Filter ignored refs out of schematic netlist cleanly before diffing
-  const rawBaseNets = parsePadsNetlist(schematicAsc);
+  // Filter ignored refs out of schematic netlist cleanly before diffing (and expand symmetric compound pins)
   const filteredBaseLines: string[] = ['*NET*'];
   for (const [netName, pins] of rawBaseNets.entries()) {
-    const kept = pins.filter((tok) => {
-      const refPart = tok.split('.')[0]?.toUpperCase() ?? '';
-      return !ignoreSet.has(refPart);
-    });
-    if (kept.length > 0) {
+    const keptSet = new Set<string>();
+    for (const tok of pins) {
+      const dot = tok.indexOf('.');
+      const refPart = (dot >= 0 ? tok.slice(0, dot) : tok).trim().toUpperCase();
+      if (ignoreSet.has(refPart)) continue;
+      if (dot > 0) {
+        const pinPart = tok.slice(dot + 1).trim().toUpperCase();
+        const expanded = expandCompoundPin(refPart, pinPart, pcbPinsByRef.get(refPart), expandedLog);
+        for (const ep of expanded) {
+          keptSet.add(`${refPart}.${ep}`);
+        }
+      } else {
+        keptSet.add(tok);
+      }
+    }
+    if (keptSet.size > 0) {
       filteredBaseLines.push(`*SIGNAL* ${netName}`);
-      filteredBaseLines.push(kept.join(' '));
+      filteredBaseLines.push(Array.from(keptSet).sort().join(' '));
     }
   }
   filteredBaseLines.push('*END*');
@@ -257,11 +330,13 @@ export function diffPadsNetlistAgainstPcbPads(
     });
   }
 
+  const compoundPadsExpanded = Array.from(expandedLog).sort();
   return {
     parity: {
       ...diff,
       unassignedPcbPads: unassignedPcbPads.sort(),
       ignoredRefs: Array.from(ignoreSet).sort(),
+      ...(compoundPadsExpanded.length > 0 ? { compoundPadsExpanded } : {}),
       note: 'pad_net_assignment_only_not_copper_continuity',
     },
     diagnostics,

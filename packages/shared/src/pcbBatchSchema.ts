@@ -72,6 +72,51 @@ export const PcbBatchOpSchema = z.discriminatedUnion('op', [
     orphanOnly: z.boolean().optional(),
     all: z.boolean().optional(),
   }),
+  z.object({
+    op: z.literal('swap_bom_code'),
+    id: z.string().min(1).optional(),
+    ref: z.string().min(1).optional(),
+    lcsc: z.string().min(1),
+    mpn: z.string().min(1).optional(),
+    manufacturer: z.string().min(1).optional(),
+    value: z.string().min(1).optional(),
+    expectedPadCount: z.number().int().positive().optional(),
+  }),
+  z.object({
+    op: z.literal('replace_footprint'),
+    id: z.string().min(1).optional(),
+    ref: z.string().min(1).optional(),
+    device: z.object({
+      libraryUuid: z.string().min(1),
+      uuid: z.string().min(1),
+    }),
+    x: z.number().optional(),
+    y: z.number().optional(),
+    rotation: z.number().optional(),
+    layer: z.number().int().optional(),
+    pinRemap: z.record(z.string(), z.string()),
+    allowUnmappedOldPins: z.boolean().optional(),
+  }),
+  z.object({
+    op: z.literal('cleanup_silk'),
+    moves: z
+      .array(
+        z.object({
+          id: z.string().min(1).optional(),
+          ref: z.string().min(1).optional(),
+          x: z.number(),
+          y: z.number(),
+          rotation: z.number().optional(),
+          layer: z.number().int().optional(),
+          fontSize: z.number().positive().optional(),
+          lineWidth: z.number().positive().optional(),
+          visible: z.boolean().optional(),
+        }),
+      )
+      .min(1),
+    minPadClearanceMil: z.number().nonnegative().optional(),
+    abortOnClearanceViolation: z.boolean().optional(),
+  }),
   z.object({ op: z.literal('rebuild_pours') }),
   z.object({
     op: z.literal('drc'),
@@ -84,10 +129,12 @@ export const PcbBatchOpSchema = z.discriminatedUnion('op', [
 export const PcbBatchRequestSchema = z.object({
   ops: z.array(PcbBatchOpSchema).min(1).max(1000),
   confirmWrite: z.boolean(),
+  dryRun: z.boolean().optional(),
   stopOnError: z.boolean().optional(),
   rollbackOnError: z.boolean().optional(),
   onSuccess: z.array(PcbPostBatchHookSchema).optional(),
   journalPath: z.string().min(1).optional(),
   boardUuid: z.string().min(1).optional(),
   batchId: z.string().min(1).optional(),
+  eproPath: z.string().min(1).optional(),
 });

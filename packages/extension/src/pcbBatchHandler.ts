@@ -14,6 +14,7 @@ import {
   extractPrimitiveId,
   safeReadState,
   summarizeCheckResult,
+  trySaveDocument,
 } from './edaHelpers.js';
 
 interface BBox {
@@ -356,40 +357,13 @@ async function runPostBatchHook(
     }
   }
 
-  // hook === 'save' — feature-detect across EasyEDA Pro save API candidates (P9.2 Lapis B)
-  const candidates: Array<{ name: string; fn?: () => Promise<boolean> }> = [
-    { name: 'dmt_Pcb.save', fn: eda.dmt_Pcb?.save?.bind(eda.dmt_Pcb) },
-    {
-      name: 'dmt_EditorControl.saveDocument',
-      fn: eda.dmt_EditorControl?.saveDocument?.bind(eda.dmt_EditorControl),
-    },
-    { name: 'dmt_Project.save', fn: eda.dmt_Project?.save?.bind(eda.dmt_Project) },
-  ];
-
-  for (const cand of candidates) {
-    if (typeof cand.fn !== 'function') continue;
-    try {
-      const saved = await cand.fn();
-      if (saved) {
-        return {
-          hook,
-          ok: true,
-          status: 'ok',
-          detail: `saved via ${cand.name}`,
-          durationMs: Date.now() - t0,
-        };
-      }
-    } catch {
-      // Try next candidate
-    }
-  }
-
+  // hook === 'save' — delegate to unified trySaveDocument(eda) (P13.3)
+  const saveRes = await trySaveDocument(eda);
   return {
     hook,
-    ok: false,
-    status: 'gui-required',
-    detail:
-      'No native save API succeeded on this EasyEDA runtime; press Ctrl+S in EasyEDA Pro GUI',
+    ok: saveRes.saved,
+    status: saveRes.status,
+    detail: saveRes.detail,
     durationMs: Date.now() - t0,
   };
 }
@@ -413,6 +387,7 @@ export async function handlePcbBatchApply(
 
   const stopOnError = params?.stopOnError !== false;
   const rollbackOnError = params?.rollbackOnError !== false;
+  const dryRun = params?.dryRun === true;
 
   // P9.2: lift any save / rebuild_pours inside ops[] into deferred post-batch hooks
   // so they NEVER trigger mid-batch rollback of committed edits.
@@ -483,6 +458,17 @@ export async function handlePcbBatchApply(
           const pcbComp = eda.pcb_PrimitiveComponent;
           if (!pcbComp?.modify) throw new Error('PCB_PrimitiveComponent.modify unavailable');
           const targetId = await resolveCompId(op.id, op.ref);
+          if (dryRun) {
+            results.push({
+              index,
+              op: op.op,
+              status: 'ok',
+              primitiveId: targetId,
+              detail: `dry_run: move_component ${op.ref ?? targetId} -> (${op.x}, ${op.y})`,
+              durationMs: Date.now() - opT0,
+            });
+            break;
+          }
           let prevProps: Record<string, unknown> | null = null;
           if (pcbComp.get) {
             const cur = await pcbComp.get(targetId).catch(() => null);
@@ -524,6 +510,387 @@ export async function handlePcbBatchApply(
           break;
         }
 
+        case 'swap_bom_code': {
+          const pcbComp = eda.pcb_PrimitiveComponent;
+          if (!pcbComp) throw new Error('PCB_PrimitiveComponent unavailable');
+          if (!dryRun && !pcbComp.modify) throw new Error('PCB_PrimitiveComponent.modify unavailable');
+          const targetId = await resolveCompId(op.id, op.ref);
+          if (op.expectedPadCount !== undefined) {
+            if (!pcbComp.getAllPadsByPrimitiveId) {
+              throw new Error(
+                'PCB_PrimitiveComponent.getAllPadsByPrimitiveId unavailable to verify expectedPadCount',
+              );
+            }
+            const pads = await pcbComp.getAllPadsByPrimitiveId(targetId);
+            if (pads.length !== op.expectedPadCount) {
+              throw new Error(
+                `PAD_COUNT_MISMATCH: ${op.ref ?? targetId} has ${pads.length} pad(s), expected ${op.expectedPadCount}`,
+              );
+            }
+          }
+          let prevProps: Record<string, unknown> | null = null;
+          if (pcbComp.get) {
+            const cur = await pcbComp.get(targetId).catch(() => null);
+            if (cur) {
+              prevProps = {
+                supplierId: safeReadState(cur, 'SupplierId'),
+                manufacturerId: safeReadState(cur, 'ManufacturerId'),
+                manufacturer: safeReadState(cur, 'Manufacturer'),
+                name: safeReadState(cur, 'Name'),
+                value: safeReadState(cur, 'Value'),
+              };
+            }
+          }
+          if (dryRun) {
+            results.push({
+              index,
+              op: op.op,
+              status: 'ok',
+              primitiveId: targetId,
+              detail: `dry_run: swap_bom_code ${op.ref ?? targetId} -> ${op.lcsc}`,
+              data: { lcsc: op.lcsc, mpn: op.mpn, value: op.value, prevProps },
+              durationMs: Date.now() - opT0,
+            });
+            break;
+          }
+          const nextProps: Record<string, unknown> = {
+            ...(prevProps ?? {}),
+            supplierId: op.lcsc,
+            ...(op.mpn !== undefined ? { manufacturerId: op.mpn } : {}),
+            ...(op.manufacturer !== undefined ? { manufacturer: op.manufacturer } : {}),
+            ...(op.value !== undefined ? { value: op.value, name: op.value } : {}),
+          };
+          const res = await pcbComp.modify!(targetId, nextProps);
+          if (res === false) throw new Error(`swap_bom_code modify(${targetId}) returned false`);
+          const rIdx = results.length;
+          results.push({
+            index,
+            op: op.op,
+            status: 'ok',
+            primitiveId: targetId,
+            detail: `swapped ${op.ref ?? targetId} -> ${op.lcsc}${op.mpn ? ` (${op.mpn})` : ''}`,
+            durationMs: Date.now() - opT0,
+          });
+          if (prevProps) {
+            undoStack.push({
+              resultIdx: rIdx,
+              undo: async () => {
+                await pcbComp.modify!(targetId, prevProps!);
+              },
+            });
+          }
+          break;
+        }
+
+        case 'replace_footprint': {
+          const pcbComp = eda.pcb_PrimitiveComponent;
+          if (!pcbComp) throw new Error('PCB_PrimitiveComponent unavailable');
+          const oldId = await resolveCompId(op.id, op.ref);
+          const cur = pcbComp.get ? await pcbComp.get(oldId).catch(() => null) : null;
+          const oldX = typeof safeReadState(cur, 'X') === 'number' ? (safeReadState(cur, 'X') as number) : 0;
+          const oldY = typeof safeReadState(cur, 'Y') === 'number' ? (safeReadState(cur, 'Y') as number) : 0;
+          const oldRot =
+            typeof safeReadState(cur, 'Rotation') === 'number'
+              ? (safeReadState(cur, 'Rotation') as number)
+              : 0;
+          const oldLayer =
+            typeof safeReadState(cur, 'Layer') === 'number' ? (safeReadState(cur, 'Layer') as number) : 1;
+          const oldRef =
+            typeof safeReadState(cur, 'Designator') === 'string'
+              ? (safeReadState(cur, 'Designator') as string)
+              : op.ref;
+
+          const targetX = op.x ?? oldX;
+          const targetY = op.y ?? oldY;
+          const targetRot = op.rotation ?? oldRot;
+          const targetLayer = op.layer ?? oldLayer;
+
+          const oldPads = pcbComp.getAllPadsByPrimitiveId
+            ? await pcbComp.getAllPadsByPrimitiveId(oldId)
+            : [];
+          const oldPadNets = new Map<string, string>();
+          for (const p of oldPads) {
+            const pNum = String(safeReadState(p, 'PadNumber') ?? '').trim();
+            const pNet = safeReadState(p, 'Net');
+            if (pNum && typeof pNet === 'string' && pNet.trim().length > 0) {
+              oldPadNets.set(pNum, pNet.trim());
+            }
+          }
+
+          const mappedNets: Record<string, string> = {};
+          const unmappedPins: string[] = [];
+          for (const [oldPin, net] of oldPadNets.entries()) {
+            const newPin = op.pinRemap[oldPin];
+            if (!newPin || newPin.trim().length === 0) {
+              unmappedPins.push(`${oldPin}(${net})`);
+            } else {
+              mappedNets[newPin.trim()] = net;
+            }
+          }
+
+          if (unmappedPins.length > 0 && !op.allowUnmappedOldPins) {
+            throw new Error(`UNMAPPED_CONNECTED_PINS: ${unmappedPins.join(', ')}`);
+          }
+
+          if (dryRun) {
+            results.push({
+              index,
+              op: op.op,
+              status: 'ok',
+              primitiveId: oldId,
+              detail: `dry_run: replace_footprint ${oldRef ?? oldId} -> ${op.device.uuid}`,
+              data: {
+                oldId,
+                ref: oldRef,
+                targetPos: { x: targetX, y: targetY, rotation: targetRot, layer: targetLayer },
+                mappedNets,
+                unmappedPins,
+              },
+              durationMs: Date.now() - opT0,
+            });
+            break;
+          }
+
+          if (!pcbComp.create) throw new Error('PCB_PrimitiveComponent.create unavailable');
+          if (!pcbComp.delete) throw new Error('PCB_PrimitiveComponent.delete unavailable');
+
+          const created = await pcbComp.create(
+            op.device,
+            targetLayer,
+            targetX,
+            targetY,
+            targetRot,
+          );
+          if (!created) throw new Error('PCB_PrimitiveComponent.create returned null/false');
+          const newId = extractPrimitiveId(created);
+          if (!newId) throw new Error('Newly created component missing primitiveId');
+
+          let oldDeleted = false;
+          const rIdx = results.length;
+          undoStack.push({
+            resultIdx: rIdx,
+            undo: async () => {
+              await pcbComp.delete!([newId]);
+              if (oldDeleted) {
+                throw new Error(
+                  `rollback deleted new component ${newId}, but old component ${oldId} was already removed and must be restored manually/from save`,
+                );
+              }
+            },
+          });
+
+          if (oldRef && pcbComp.modify) {
+            await pcbComp.modify(newId, { designator: oldRef });
+          }
+
+          const remappedPads: string[] = [];
+          const unremappedPads: string[] = [];
+          const newPads = pcbComp.getAllPadsByPrimitiveId
+            ? await pcbComp.getAllPadsByPrimitiveId(newId)
+            : [];
+          const newPadByNum = new Map<string, string>();
+          for (const np of newPads) {
+            const npNum = String(safeReadState(np, 'PadNumber') ?? '').trim();
+            const npId = extractPrimitiveId(np);
+            if (npNum && npId) newPadByNum.set(npNum, npId);
+          }
+
+          for (const [newPin, net] of Object.entries(mappedNets)) {
+            const npId = newPadByNum.get(newPin);
+            if (!npId || !eda.pcb_PrimitivePad?.modify) {
+              unremappedPads.push(`${newPin}(${net})`);
+              continue;
+            }
+            const modRes = await eda.pcb_PrimitivePad.modify(npId, { net });
+            if (modRes === false) {
+              unremappedPads.push(`${newPin}(${net})`);
+            } else {
+              remappedPads.push(`${newPin}->${net}`);
+            }
+          }
+
+          const delRes = await pcbComp.delete([oldId]);
+          if (delRes === false) throw new Error(`PCB_PrimitiveComponent.delete(${oldId}) returned false`);
+          oldDeleted = true;
+
+          results.push({
+            index,
+            op: op.op,
+            status: 'ok',
+            primitiveId: newId,
+            detail: `replaced ${oldRef ?? oldId} -> ${newId} (remapped=${remappedPads.length}, unremapped=${unremappedPads.length})`,
+            data: { oldId, newId, ref: oldRef, remappedPads, unremappedPads, unmappedPins },
+            durationMs: Date.now() - opT0,
+          });
+          break;
+        }
+
+        case 'cleanup_silk': {
+          const pcbStr = eda.pcb_PrimitiveString;
+          if (!pcbStr) throw new Error('PCB_PrimitiveString unavailable');
+          if (!dryRun && !pcbStr.modify) throw new Error('PCB_PrimitiveString.modify unavailable');
+
+          const clearanceMil = op.minPadClearanceMil ?? 6;
+          const abortOnViolation = op.abortOnClearanceViolation !== false;
+
+          const padBoxes: Array<{ layerKey: 'top' | 'bottom' | 'both'; box: BBox; label: string }> = [];
+          if (clearanceMil > 0 && eda.pcb_PrimitivePad?.getAll) {
+            const rawPads = await eda.pcb_PrimitivePad.getAll();
+            for (const p of rawPads) {
+              const px = safeReadState(p, 'X');
+              const py = safeReadState(p, 'Y');
+              if (typeof px !== 'number' || typeof py !== 'number') continue;
+              const pw = typeof safeReadState(p, 'Width') === 'number' ? (safeReadState(p, 'Width') as number) : 20;
+              const ph = typeof safeReadState(p, 'Height') === 'number' ? (safeReadState(p, 'Height') as number) : 20;
+              const pLayer = safeReadState(p, 'Layer');
+              const layerKey: 'top' | 'bottom' | 'both' =
+                pLayer === 1 ? 'top' : pLayer === 2 ? 'bottom' : 'both';
+              const pNum = String(safeReadState(p, 'PadNumber') ?? '');
+              padBoxes.push({
+                layerKey,
+                box: {
+                  minX: px - pw / 2 - clearanceMil,
+                  maxX: px + pw / 2 + clearanceMil,
+                  minY: py - ph / 2 - clearanceMil,
+                  maxY: py + ph / 2 + clearanceMil,
+                },
+                label: pNum || extractPrimitiveId(p) || 'pad',
+              });
+            }
+          }
+
+          let allStrings: unknown[] | null = null;
+          const findStringByRef = async (ref: string): Promise<{ id: string; raw: unknown } | null> => {
+            if (!allStrings) {
+              allStrings = pcbStr.getAll ? await pcbStr.getAll() : [];
+            }
+            const refU = ref.trim().toUpperCase();
+            for (const s of allStrings) {
+              const txt = String(safeReadState(s, 'Text') ?? safeReadState(s, 'Content') ?? '')
+                .trim()
+                .toUpperCase();
+              const sid = extractPrimitiveId(s);
+              if (sid && txt === refU) return { id: sid, raw: s };
+            }
+            return null;
+          };
+
+          const resolvedMoves: Array<{
+            move: (typeof op.moves)[number];
+            id: string;
+            raw: unknown;
+            effectiveLayer: number;
+          }> = [];
+          const violations: string[] = [];
+
+          for (const move of op.moves) {
+            let sid = move.id;
+            let raw: unknown = null;
+            if (!sid) {
+              if (!move.ref) throw new Error('cleanup_silk move requires id or ref');
+              const hit = await findStringByRef(move.ref);
+              if (!hit) throw new Error(`PCB silk string for ref "${move.ref}" not found`);
+              sid = hit.id;
+              raw = hit.raw;
+            } else if (pcbStr.get) {
+              raw = await pcbStr.get(sid).catch(() => null);
+            }
+            const curLayer = safeReadState(raw, 'Layer');
+            const effectiveLayer =
+              move.layer ?? (typeof curLayer === 'number' ? curLayer : 3);
+            const silkSide: 'top' | 'bottom' =
+              effectiveLayer === 2 || effectiveLayer === 4 ? 'bottom' : 'top';
+
+            for (const pb of padBoxes) {
+              if (pb.layerKey !== 'both' && pb.layerKey !== silkSide) continue;
+              if (
+                move.x >= pb.box.minX &&
+                move.x <= pb.box.maxX &&
+                move.y >= pb.box.minY &&
+                move.y <= pb.box.maxY
+              ) {
+                violations.push(
+                  `${move.ref ?? sid}@(${move.x},${move.y}) violates ${clearanceMil}mil clearance to pad ${pb.label}`,
+                );
+                break;
+              }
+            }
+            resolvedMoves.push({ move, id: sid, raw, effectiveLayer });
+          }
+
+          if (violations.length > 0 && abortOnViolation) {
+            throw new Error(`SILK_PAD_CLEARANCE_VIOLATION: ${violations.join('; ')}`);
+          }
+
+          if (dryRun) {
+            results.push({
+              index,
+              op: op.op,
+              status: 'ok',
+              detail: `dry_run: validated ${resolvedMoves.length} silk move(s), ${violations.length} clearance warning(s)`,
+              data: { count: resolvedMoves.length, violations },
+              durationMs: Date.now() - opT0,
+            });
+            break;
+          }
+
+          const movedUndo: Array<() => Promise<void>> = [];
+          for (const item of resolvedMoves) {
+            const prevProps = item.raw
+              ? {
+                  text: safeReadState(item.raw, 'Text') ?? safeReadState(item.raw, 'Content'),
+                  x: safeReadState(item.raw, 'X'),
+                  y: safeReadState(item.raw, 'Y'),
+                  rotation: safeReadState(item.raw, 'Rotation'),
+                  layer: safeReadState(item.raw, 'Layer'),
+                  fontSize: safeReadState(item.raw, 'FontSize'),
+                  lineWidth: safeReadState(item.raw, 'LineWidth'),
+                  visible: safeReadState(item.raw, 'Visible'),
+                }
+              : null;
+            const nextProps: Record<string, unknown> = {
+              ...(prevProps ?? {}),
+              x: item.move.x,
+              y: item.move.y,
+              ...(item.move.rotation !== undefined ? { rotation: item.move.rotation } : {}),
+              ...(item.move.layer !== undefined ? { layer: item.move.layer } : {}),
+              ...(item.move.fontSize !== undefined ? { fontSize: item.move.fontSize } : {}),
+              ...(item.move.lineWidth !== undefined ? { lineWidth: item.move.lineWidth } : {}),
+              ...(item.move.visible !== undefined ? { visible: item.move.visible } : {}),
+            };
+            const modRes = await pcbStr.modify!(item.id, nextProps);
+            if (modRes === false) {
+              throw new Error(`PCB_PrimitiveString.modify(${item.id}) returned false`);
+            }
+            if (prevProps) {
+              movedUndo.push(async () => {
+                await pcbStr.modify!(item.id, prevProps);
+              });
+            }
+          }
+
+          const rIdx = results.length;
+          results.push({
+            index,
+            op: op.op,
+            status: 'ok',
+            detail: `moved ${resolvedMoves.length} silk item(s)${violations.length > 0 ? ` (${violations.length} clearance warning(s))` : ''}`,
+            data: { count: resolvedMoves.length, violations },
+            durationMs: Date.now() - opT0,
+          });
+          if (movedUndo.length > 0) {
+            undoStack.push({
+              resultIdx: rIdx,
+              undo: async () => {
+                for (let u = movedUndo.length - 1; u >= 0; u--) {
+                  await movedUndo[u]();
+                }
+              },
+            });
+          }
+          break;
+        }
+
         case 'delete_primitives': {
           const apiMap = {
             component: eda.pcb_PrimitiveComponent,
@@ -535,6 +902,16 @@ export async function handlePcbBatchApply(
           } as const;
           const api = apiMap[op.kind];
           if (!api?.delete) throw new Error(`PCB delete API unavailable for kind "${op.kind}"`);
+          if (dryRun) {
+            results.push({
+              index,
+              op: op.op,
+              status: 'ok',
+              detail: `dry_run: delete ${op.ids.length} ${op.kind}(s)`,
+              durationMs: Date.now() - opT0,
+            });
+            break;
+          }
           const res = await api.delete(op.ids);
           if (res === false) throw new Error(`delete(${op.kind}) returned false`);
           results.push({
@@ -550,6 +927,16 @@ export async function handlePcbBatchApply(
         case 'add_track': {
           const pcbLine = eda.pcb_PrimitiveLine;
           if (!pcbLine?.create) throw new Error('PCB_PrimitiveLine.create unavailable');
+          if (dryRun) {
+            results.push({
+              index,
+              op: op.op,
+              status: 'ok',
+              detail: `dry_run: add_track ${op.net} L${op.layer}`,
+              durationMs: Date.now() - opT0,
+            });
+            break;
+          }
           const created = await pcbLine.create(
             op.net,
             op.layer,
@@ -583,6 +970,16 @@ export async function handlePcbBatchApply(
         case 'add_via': {
           const pcbVia = eda.pcb_PrimitiveVia;
           if (!pcbVia?.create) throw new Error('PCB_PrimitiveVia.create unavailable');
+          if (dryRun) {
+            results.push({
+              index,
+              op: op.op,
+              status: 'ok',
+              detail: `dry_run: add_via ${op.net}`,
+              durationMs: Date.now() - opT0,
+            });
+            break;
+          }
           const created = await pcbVia.create(
             op.net,
             op.x,
@@ -614,6 +1011,16 @@ export async function handlePcbBatchApply(
         case 'add_text': {
           const pcbStr = eda.pcb_PrimitiveString;
           if (!pcbStr?.create) throw new Error('PCB_PrimitiveString.create unavailable');
+          if (dryRun) {
+            results.push({
+              index,
+              op: op.op,
+              status: 'ok',
+              detail: `dry_run: add_text "${op.text}"`,
+              durationMs: Date.now() - opT0,
+            });
+            break;
+          }
           const created = await pcbStr.create(
             op.layer,
             op.x,
@@ -650,6 +1057,17 @@ export async function handlePcbBatchApply(
         case 'modify_text': {
           const pcbStr = eda.pcb_PrimitiveString;
           if (!pcbStr?.modify) throw new Error('PCB_PrimitiveString.modify unavailable');
+          if (dryRun) {
+            results.push({
+              index,
+              op: op.op,
+              status: 'ok',
+              primitiveId: op.id,
+              detail: `dry_run: modify_text ${op.id}`,
+              durationMs: Date.now() - opT0,
+            });
+            break;
+          }
           let prevProps: Record<string, unknown> | null = null;
           if (pcbStr.get) {
             const cur = await pcbStr.get(op.id).catch(() => null);
@@ -735,6 +1153,18 @@ export async function handlePcbBatchApply(
               status: 'ok',
               detail: '0 matching teardrop regions to delete',
               data: { deletedIds: [], count: 0 },
+              durationMs: Date.now() - opT0,
+            });
+            break;
+          }
+
+          if (dryRun) {
+            results.push({
+              index,
+              op: op.op,
+              status: 'ok',
+              detail: `dry_run: delete ${targetIds.length} teardrop region(s)`,
+              data: { candidateIds: targetIds, count: targetIds.length },
               durationMs: Date.now() - opT0,
             });
             break;
@@ -856,13 +1286,13 @@ export async function handlePcbBatchApply(
 
   const okCount = results.filter((r) => r.status === 'ok').length;
   const failedCount = results.filter((r) => r.status === 'failed').length;
-  const applied = failedCount === 0 || (!rollbackOnError && okCount > 0);
+  const applied = !dryRun && (failedCount === 0 || (!rollbackOnError && okCount > 0));
 
-  // Execute post-batch hooks ONLY when batch succeeded; hook failures NEVER trigger rollback.
+  // Execute post-batch hooks ONLY when batch succeeded and not dryRun; hook failures NEVER trigger rollback.
   let hookResults: PcbBatchHookResult[] | undefined;
   let boardSaved = false;
   const pendingHooks: string[] = [];
-  if (failedCount === 0 && requestedHooks.length > 0) {
+  if (!dryRun && failedCount === 0 && requestedHooks.length > 0) {
     hookResults = [];
     for (const hook of requestedHooks) {
       const hr = await runPostBatchHook(eda, hook);
@@ -876,8 +1306,11 @@ export async function handlePcbBatchApply(
   }
 
   const batchOk = failedCount === 0;
-  const status =
-    !batchOk
+  const status = dryRun
+    ? batchOk
+      ? 'dry_run'
+      : 'failed'
+    : !batchOk
       ? rolledBackCount > 0
         ? 'rolled_back'
         : 'failed'
@@ -888,6 +1321,7 @@ export async function handlePcbBatchApply(
   return {
     ok: batchOk,
     status,
+    ...(dryRun ? { dryRun: true } : {}),
     ...(pendingHooks.length > 0 ? { pendingHooks } : {}),
     applied,
     totalOps: allOps.length,

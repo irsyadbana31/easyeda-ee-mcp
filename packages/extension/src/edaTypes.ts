@@ -61,20 +61,28 @@ export interface EdaRuntime {
     openDocument?(uuid: string): Promise<unknown>;
     saveDocument?(uuid?: string): Promise<boolean>;
     getCurrentDocumentInfo?(): Promise<EdaDocumentInfo | null>;
+    isModified?(): boolean | Promise<boolean>;
+    hasUnsavedChanges?(): boolean | Promise<boolean>;
   };
   dmt_Project?: {
     getCurrentProjectInfo?(): Promise<{ uuid?: string; name?: string } | null>;
     save?(): Promise<boolean>;
+    isModified?(): boolean | Promise<boolean>;
+    hasUnsavedChanges?(): boolean | Promise<boolean>;
   };
   dmt_Schematic?: {
     save?(): Promise<boolean>;
     getAllSchematicPagesInfo?(): Promise<unknown>;
     getCurrentSchematicPageInfo?(): Promise<unknown>;
+    isModified?(): boolean | Promise<boolean>;
+    hasUnsavedChanges?(): boolean | Promise<boolean>;
   };
   dmt_Pcb?: {
     save?(): Promise<boolean>;
     getAllPcbsInfo?(): Promise<unknown>;
     getCurrentPcbInfo?(): Promise<unknown>;
+    isModified?(): boolean | Promise<boolean>;
+    hasUnsavedChanges?(): boolean | Promise<boolean>;
   };
   lib_Device?: {
     search?(
@@ -180,11 +188,19 @@ export interface EdaRuntime {
     getAll?(): Promise<unknown[]>;
     get?(id: string): Promise<unknown>;
     getAllPadsByPrimitiveId?(id: string): Promise<unknown[]>;
+    create?(
+      device: { libraryUuid: string; uuid: string },
+      layer: number,
+      x: number,
+      y: number,
+      rotation?: number,
+    ): Promise<unknown>;
     modify?(id: string, prop: Record<string, unknown>): Promise<unknown>;
     delete?(ids: string | string[]): Promise<unknown>;
   };
   pcb_PrimitivePad?: {
     getAll?(): Promise<unknown[]>;
+    modify?(id: string, prop: Record<string, unknown>): Promise<unknown>;
   };
   pcb_PrimitiveLine?: {
     getAll?(): Promise<unknown[]>;
@@ -261,5 +277,7 @@ export interface EdaRuntime {
   };
   pcb_ManufactureData?: {
     getGerberFile?(): Promise<unknown>;
+    getPickAndPlaceFile?(): Promise<unknown>;
+    getCoordinateFile?(): Promise<unknown>;
   };
 }

@@ -263,6 +263,7 @@ export interface SchematicPcbParity {
   splitNets: Array<{ baselineNet: string; candidateNets: string[]; pins: string[] }>;
   unassignedPcbPads: string[];
   ignoredRefs: string[];
+  compoundPadsExpanded?: string[];
   note: 'pad_net_assignment_only_not_copper_continuity';
 }
 

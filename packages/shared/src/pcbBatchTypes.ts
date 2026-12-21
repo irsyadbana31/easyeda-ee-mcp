@@ -92,6 +92,44 @@ export type PcbBatchOp =
       orphanOnly?: boolean;
       all?: boolean;
     }
+  | {
+      op: 'swap_bom_code';
+      id?: string;
+      ref?: string;
+      lcsc: string;
+      mpn?: string;
+      manufacturer?: string;
+      value?: string;
+      expectedPadCount?: number;
+    }
+  | {
+      op: 'replace_footprint';
+      id?: string;
+      ref?: string;
+      device: { libraryUuid: string; uuid: string };
+      x?: number;
+      y?: number;
+      rotation?: number;
+      layer?: number;
+      pinRemap: Record<string, string>;
+      allowUnmappedOldPins?: boolean;
+    }
+  | {
+      op: 'cleanup_silk';
+      moves: Array<{
+        id?: string;
+        ref?: string;
+        x: number;
+        y: number;
+        rotation?: number;
+        layer?: number;
+        fontSize?: number;
+        lineWidth?: number;
+        visible?: boolean;
+      }>;
+      minPadClearanceMil?: number;
+      abortOnClearanceViolation?: boolean;
+    }
   | { op: 'rebuild_pours' }
   | { op: 'drc'; strict?: boolean; failOnViolations?: boolean }
   | { op: 'save' };
@@ -203,6 +241,7 @@ export type BatchOutcomeStatus =
 export interface PcbBatchApplyResult {
   ok: boolean;
   status?: BatchOutcomeStatus;
+  dryRun?: boolean;
   pendingHooks?: string[];
   applied: boolean;
   totalOps: number;
@@ -218,5 +257,6 @@ export interface PcbBatchApplyResult {
   deferredOps?: PcbBatchDeferredOp[];
   hookResults?: PcbBatchHookResult[];
   boardSaved?: boolean;
+  eproVerification?: { before?: unknown; after?: unknown; changed?: boolean };
   results: PcbBatchOpResult[];
 }

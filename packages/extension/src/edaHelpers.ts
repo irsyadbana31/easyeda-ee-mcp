@@ -377,7 +377,7 @@ export async function serializeExportFile(
     if (typeof blobLike.arrayBuffer === 'function' || typeof blobLike.text === 'function') {
       const fileName = blobLike.name ?? `export.${format}`;
       const sizeBytes = typeof blobLike.size === 'number' ? blobLike.size : 0;
-      if ((format === 'bom' || format === 'netlist') && typeof blobLike.text === 'function') {
+      if ((format === 'bom' || format === 'netlist' || format === 'pnp') && typeof blobLike.text === 'function') {
         const text = await blobLike.text();
         return { fileName, sizeBytes: sizeBytes || text.length, mimeType: blobLike.type, text };
       }
@@ -472,6 +472,125 @@ export async function ensureActivePcbDocument(
   return { activated: false, pcbUuid };
 }
 
+export interface SaveCapabilitiesReport {
+  dmtPcbSave: boolean;
+  dmtSchematicSave: boolean;
+  dmtEditorControlSaveDocument: boolean;
+  dmtProjectSave: boolean;
+  pcbRebuildPours: boolean;
+  dirtyStateApiAvailable: boolean;
+  dirty: boolean | null;
+}
+
+export async function probeSaveCapabilities(eda: EdaRuntime): Promise<SaveCapabilitiesReport> {
+  const dirtyCandidates: Array<(() => boolean | Promise<boolean>) | undefined> = [
+    eda.dmt_Pcb?.isModified?.bind(eda.dmt_Pcb),
+    eda.dmt_Pcb?.hasUnsavedChanges?.bind(eda.dmt_Pcb),
+    eda.dmt_Schematic?.isModified?.bind(eda.dmt_Schematic),
+    eda.dmt_Schematic?.hasUnsavedChanges?.bind(eda.dmt_Schematic),
+    eda.dmt_EditorControl?.isModified?.bind(eda.dmt_EditorControl),
+    eda.dmt_EditorControl?.hasUnsavedChanges?.bind(eda.dmt_EditorControl),
+    eda.dmt_Project?.isModified?.bind(eda.dmt_Project),
+    eda.dmt_Project?.hasUnsavedChanges?.bind(eda.dmt_Project),
+  ];
+
+  let dirtyStateApiAvailable = false;
+  let dirty: boolean | null = null;
+  for (const fn of dirtyCandidates) {
+    if (typeof fn !== 'function') continue;
+    dirtyStateApiAvailable = true;
+    try {
+      const val = await fn();
+      if (typeof val === 'boolean') {
+        dirty = val;
+        break;
+      }
+    } catch {
+      // Ignore failing getter; continue probing other candidates
+    }
+  }
+
+  return {
+    dmtPcbSave: typeof eda.dmt_Pcb?.save === 'function',
+    dmtSchematicSave: typeof eda.dmt_Schematic?.save === 'function',
+    dmtEditorControlSaveDocument: typeof eda.dmt_EditorControl?.saveDocument === 'function',
+    dmtProjectSave: typeof eda.dmt_Project?.save === 'function',
+    pcbRebuildPours: typeof eda.pcb_PrimitivePour?.rebuildAll === 'function',
+    dirtyStateApiAvailable,
+    dirty,
+  };
+}
+
+export interface TrySaveDocumentResult {
+  saved: boolean;
+  status: 'ok' | 'gui-required';
+  documentType: 'schematic' | 'pcb' | 'none';
+  attemptedCandidates: string[];
+  succeededCandidate?: string;
+  detail: string;
+}
+
+export async function trySaveDocument(eda: EdaRuntime): Promise<TrySaveDocumentResult> {
+  const docInfo = await readCurrentDocInfo(eda);
+  const documentType = mapDocumentType(docInfo?.documentType);
+
+  const ordered: Array<{ name: string; fn?: () => Promise<boolean> }> = [];
+  if (documentType === 'pcb') {
+    ordered.push({ name: 'dmt_Pcb.save', fn: eda.dmt_Pcb?.save?.bind(eda.dmt_Pcb) });
+  } else if (documentType === 'schematic') {
+    ordered.push({
+      name: 'dmt_Schematic.save',
+      fn: eda.dmt_Schematic?.save?.bind(eda.dmt_Schematic),
+    });
+  } else {
+    ordered.push({
+      name: 'dmt_Schematic.save',
+      fn: eda.dmt_Schematic?.save?.bind(eda.dmt_Schematic),
+    });
+    ordered.push({ name: 'dmt_Pcb.save', fn: eda.dmt_Pcb?.save?.bind(eda.dmt_Pcb) });
+  }
+
+  ordered.push({
+    name: 'dmt_EditorControl.saveDocument',
+    fn: eda.dmt_EditorControl?.saveDocument
+      ? () => eda.dmt_EditorControl!.saveDocument!(docInfo?.uuid)
+      : undefined,
+  });
+  ordered.push({ name: 'dmt_Project.save', fn: eda.dmt_Project?.save?.bind(eda.dmt_Project) });
+
+  const attemptedCandidates: string[] = [];
+  for (const cand of ordered) {
+    if (typeof cand.fn !== 'function') continue;
+    attemptedCandidates.push(cand.name);
+    try {
+      const res = await cand.fn();
+      if (res) {
+        return {
+          saved: true,
+          status: 'ok',
+          documentType,
+          attemptedCandidates,
+          succeededCandidate: cand.name,
+          detail: `saved via ${cand.name}`,
+        };
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+
+  return {
+    saved: false,
+    status: 'gui-required',
+    documentType,
+    attemptedCandidates,
+    detail:
+      attemptedCandidates.length === 0
+        ? 'No native save API available on this EasyEDA runtime; press Ctrl+S in EasyEDA Pro GUI'
+        : `No native save API succeeded (tried: ${attemptedCandidates.join(', ')}); press Ctrl+S in EasyEDA Pro GUI`,
+  };
+}
+
 export async function getEditorStatus(eda: EdaRuntime) {
   const version = eda.sys_Environment?.getEditorCurrentVersion
     ? await eda.sys_Environment.getEditorCurrentVersion()
@@ -490,11 +609,14 @@ export async function getEditorStatus(eda: EdaRuntime) {
     if (Array.isArray(pages)) availableSchematicPages = pages.length;
   }
 
+  const saveCapabilities = await probeSaveCapabilities(eda);
+
   return {
     easyedaVersion: version,
     projectName,
     documentType,
     documentUuid: docInfo?.uuid,
+    saveCapabilities,
     ...(availableSchematicPages !== undefined ? { availableSchematicPages } : {}),
   };
 }

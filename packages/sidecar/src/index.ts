@@ -6,4 +6,5 @@ export * from './pcbLiveAudit.js';
 export * from './patchSimulator.js';
 export * from './idempotencyJournal.js';
 export * from './diskArtifactVerifier.js';
+export * from './exportBundle.js';
 export * from './placementContextAdapter.js';
