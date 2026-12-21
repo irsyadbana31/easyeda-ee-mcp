@@ -499,7 +499,10 @@ export function buildExportBundle(opts: BuildExportBundleOptions): ExportBundleR
     }
   }
 
-  const verification = verifyJlcpcbExportDir(outDir, { layerCount: opts.layerCount ?? 4 });
+  const verification = verifyJlcpcbExportDir(
+    outDir,
+    opts.layerCount !== undefined ? { layerCount: opts.layerCount } : {},
+  );
   if (!verification.ok) {
     errors.push(...verification.errors);
   }

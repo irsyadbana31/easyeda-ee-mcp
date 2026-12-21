@@ -251,6 +251,136 @@ export function normalizePin(
   };
 }
 
+export function extractStringField(
+  value: unknown,
+  opts: { allowUuid?: boolean } = {},
+): string {
+  if (typeof value === 'string') return value.trim();
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  if (value && typeof value === 'object') {
+    const rec = value as Record<string, unknown>;
+    if (typeof rec.getName === 'function') {
+      try {
+        const res = (rec.getName as () => unknown).call(value);
+        if (typeof res === 'string' && res.trim()) return res.trim();
+      } catch {
+        // fall through
+      }
+    }
+    const keys = opts.allowUuid
+      ? ['name', 'title', 'footprintName', 'displayName', 'label', 'value', 'uuid']
+      : ['name', 'title', 'footprintName', 'displayName', 'label', 'value'];
+    for (const key of keys) {
+      const candidate = safeReadState(value, key.charAt(0).toUpperCase() + key.slice(1)) ?? rec[key];
+      if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
+      if (typeof candidate === 'number' || typeof candidate === 'boolean') return String(candidate);
+    }
+  }
+  return '';
+}
+
+function readOtherPropertyMap(raw: unknown): Map<string, unknown> {
+  const map = new Map<string, unknown>();
+  for (const key of ['OtherProperty', 'Property', 'Properties', 'Attribute', 'Attributes']) {
+    const bag = safeReadState(raw, key);
+    if (!bag || typeof bag !== 'object' || Array.isArray(bag)) continue;
+    for (const [k, v] of Object.entries(bag as Record<string, unknown>)) {
+      if (v !== undefined && v !== null) {
+        map.set(k.trim().toLowerCase(), v);
+      }
+    }
+  }
+  return map;
+}
+
+function isUnresolvedTemplate(text: string): boolean {
+  return /^=\{[^{}]+\}$/.test(text.trim());
+}
+
+function resolveTemplateValue(
+  rawText: string,
+  rawComp: unknown,
+  propMap: Map<string, unknown>,
+  depth = 0,
+): string {
+  const trimmed = rawText.trim();
+  if (!trimmed || depth > 3) return '';
+  if (!trimmed.includes('={')) return trimmed;
+
+  const replaced = trimmed.replace(/=\{([^{}]+)\}/g, (_, token: string) => {
+    const key = token.trim();
+    const keyLower = key.toLowerCase();
+    const fromBag = propMap.get(keyLower);
+    const bagStr = extractStringField(fromBag);
+    if (bagStr && !isUnresolvedTemplate(bagStr) && bagStr !== trimmed) {
+      return resolveTemplateValue(bagStr, rawComp, propMap, depth + 1);
+    }
+    const pascal = key.length > 0 ? key.charAt(0).toUpperCase() + key.slice(1) : key;
+    const fromState = extractStringField(safeReadState(rawComp, pascal));
+    if (fromState && !isUnresolvedTemplate(fromState) && fromState !== trimmed) {
+      return resolveTemplateValue(fromState, rawComp, propMap, depth + 1);
+    }
+    return '';
+  });
+
+  const finalStr = replaced.trim();
+  return finalStr.includes('={') ? '' : finalStr;
+}
+
+export function extractFootprintName(raw: unknown): string {
+  const propMap = readOtherPropertyMap(raw);
+  const candidates: unknown[] = [
+    safeReadState(raw, 'FootprintName'),
+    safeReadState(raw, 'Footprint'),
+    safeReadState(raw, 'Package'),
+    safeReadState(raw, 'PackageName'),
+    propMap.get('footprint'),
+    propMap.get('footprint name'),
+    propMap.get('package'),
+  ];
+  for (const cand of candidates) {
+    const extracted = extractStringField(cand, { allowUuid: false });
+    if (!extracted) continue;
+    const resolved = resolveTemplateValue(extracted, raw, propMap);
+    if (resolved) return resolved;
+  }
+  // Last-resort fallback: accept uuid only if no human-readable footprint exists anywhere
+  for (const cand of candidates) {
+    const extracted = extractStringField(cand, { allowUuid: true });
+    if (!extracted) continue;
+    const resolved = resolveTemplateValue(extracted, raw, propMap);
+    if (resolved) return resolved;
+  }
+  return '';
+}
+
+export function resolveComponentField(
+  raw: unknown,
+  stateKeys: readonly string[],
+  propKeys: readonly string[],
+): string {
+  const propMap = readOtherPropertyMap(raw);
+  const candidates: unknown[] = [
+    ...stateKeys.map((k) => safeReadState(raw, k)),
+    ...propKeys.map((k) => propMap.get(k.toLowerCase())),
+  ];
+  for (const cand of candidates) {
+    const extracted = extractStringField(cand);
+    if (!extracted) continue;
+    const resolved = resolveTemplateValue(extracted, raw, propMap);
+    if (resolved) return resolved;
+  }
+  return '';
+}
+
+export function resolveComponentValue(raw: unknown): string {
+  return resolveComponentField(
+    raw,
+    ['Value', 'Name', 'Comment'],
+    ['value', 'comment', 'resistance', 'capacitance', 'device name', 'symbol'],
+  );
+}
+
 export function normalizeComponent(raw: unknown) {
   const primitiveId = extractPrimitiveId(raw) ?? '';
   const designator = safeReadState(raw, 'Designator');

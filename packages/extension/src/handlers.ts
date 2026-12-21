@@ -3,13 +3,37 @@ import type { EdaRuntime } from './edaTypes.js';
 import {
   ensureActivePcbDocument,
   ensureActiveSchematicPage,
+  extractFootprintName,
   getEditorStatus,
-  normalizeComponent,
+  resolveComponentField,
+  resolveComponentValue,
   safeReadState,
   serializeExportFile,
   summarizeCheckResult,
   trySaveDocument,
 } from './edaHelpers.js';
+
+function csvCell(value: string): string {
+  return `"${value.replace(/"/g, '""')}"`;
+}
+
+function buildBomCsvFromComponents(rawComps: unknown[]): { rowCount: number; csv: string } {
+  const rows: string[] = [];
+  for (const c of rawComps) {
+    const des = safeReadState(c, 'Designator');
+    const desStr = typeof des === 'string' ? des.trim() : '';
+    const val = resolveComponentValue(c);
+    if (!desStr && !val) continue;
+    const fp = extractFootprintName(c);
+    const lcsc = resolveComponentField(c, ['SupplierId'], ['supplier part', 'lcsc', 'lcsc part', 'lcsc part #']);
+    const mpn = resolveComponentField(c, ['ManufacturerId'], ['manufacturer part', 'mpn']);
+    rows.push([csvCell(desStr), csvCell(val), csvCell(fp), csvCell(lcsc), csvCell(mpn)].join(','));
+  }
+  return {
+    rowCount: rows.length,
+    csv: ['reference,value,footprint,lcsc,mpn', ...rows].join('\n'),
+  };
+}
 import { handlePcbBatchApply } from './pcbBatchHandler.js';
 import { handleReadPcbGeometry } from './pcbGeometryHandler.js';
 import { handleSchBatchApply } from './schBatchHandler.js';
@@ -124,25 +148,12 @@ export async function handleBridgeRequest(
         if (eda.sch_PrimitiveComponent?.getAll) {
           try {
             const rawComps = await eda.sch_PrimitiveComponent.getAll();
-            const comps = rawComps.map(normalizeComponent).filter((c) => c.designator || c.name);
-            if (comps.length > 0) {
-              const csvRows = [
-                'reference,value,footprint,lcsc,mpn',
-                ...comps.map((c) => {
-                  const rawMatch = rawComps.find((r) => String(safeReadState(r, 'Designator') ?? '') === c.designator);
-                  const fp = String(
-                    safeReadState(rawMatch, 'FootprintName') ??
-                      safeReadState(rawMatch, 'Footprint') ??
-                      '',
-                  );
-                  return `"${(c.designator ?? '').replace(/"/g, '""')}","${(c.name ?? '').replace(/"/g, '""')}","${fp.replace(/"/g, '""')}","${(c.supplierId ?? '').replace(/"/g, '""')}","${(c.manufacturerId ?? '').replace(/"/g, '""')}"`;
-                }),
-              ];
+            const bom = buildBomCsvFromComponents(rawComps);
+            if (bom.rowCount > 0) {
               return {
                 format,
                 source: 'schematic_components_fallback',
-                rowCount: comps.length,
-                csv: csvRows.join('\n'),
+                ...bom,
               };
             }
           } catch {
@@ -151,24 +162,12 @@ export async function handleBridgeRequest(
         }
         if (eda.pcb_PrimitiveComponent?.getAll) {
           const rawComps = await eda.pcb_PrimitiveComponent.getAll();
-          const rows: string[] = [];
-          for (const c of rawComps) {
-            const des = safeReadState(c, 'Designator');
-            if (typeof des !== 'string' || !des.trim()) continue;
-            const val = String(safeReadState(c, 'Value') ?? safeReadState(c, 'Name') ?? '');
-            const fp = String(safeReadState(c, 'FootprintName') ?? safeReadState(c, 'Footprint') ?? '');
-            const lcsc = String(safeReadState(c, 'SupplierId') ?? '');
-            const mpn = String(safeReadState(c, 'ManufacturerId') ?? '');
-            rows.push(
-              `"${des.trim().replace(/"/g, '""')}","${val.replace(/"/g, '""')}","${fp.replace(/"/g, '""')}","${lcsc.replace(/"/g, '""')}","${mpn.replace(/"/g, '""')}"`,
-            );
-          }
-          if (rows.length > 0) {
+          const bom = buildBomCsvFromComponents(rawComps);
+          if (bom.rowCount > 0) {
             return {
               format,
               source: 'pcb_components_fallback',
-              rowCount: rows.length,
-              csv: ['reference,value,footprint,lcsc,mpn', ...rows].join('\n'),
+              ...bom,
             };
           }
         }

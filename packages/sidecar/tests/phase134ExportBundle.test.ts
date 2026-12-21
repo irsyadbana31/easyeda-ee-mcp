@@ -182,4 +182,55 @@ describe('Phase 13.4 exportBundle', () => {
     expect(report.pdfDiagnosis?.exported).toBe(false);
     expect(report.pdfDiagnosis?.apiPresent?.getPdfFile).toBe(false);
   });
+
+  it('auto-detects 2-layer Gerber when layerCount is omitted and catches incomplete 4-layer Gerbers', () => {
+    const out2L = makeTmp('ee-auto-2l-');
+    const zip2L = makeMinimalZip(['b.GTL', 'b.GBL', 'b.GTS', 'b.GBS', 'b.GKO', 'b.DRL']);
+
+    const rep2L = buildExportBundle({
+      outputDir: out2L,
+      source: 'live',
+      payloads: [
+        { format: 'gerber', fileName: 'gerber_2l.zip', base64: zip2L.toString('base64') },
+        { format: 'bom', csv: 'reference,value,footprint,lcsc\nR1,10k,0603,C25804\n' },
+        { format: 'pnp', csv: 'Designator,Mid X,Mid Y,Layer,Rotation\nR1,1.0,2.0,Top,0\n' },
+      ],
+    });
+    expect(rep2L.ok).toBe(true);
+    expect(rep2L.verification.detectedLayerCount).toBe(2);
+    expect(rep2L.verification.layerCountSource).toBe('auto_detected');
+
+    // Explicit layerCount=4 must still fail closed on a 2-layer Gerber
+    const outExplicit4L = makeTmp('ee-exp-4l-');
+    const repExplicit4L = buildExportBundle({
+      outputDir: outExplicit4L,
+      source: 'live',
+      layerCount: 4,
+      payloads: [
+        { format: 'gerber', fileName: 'gerber_2l.zip', base64: zip2L.toString('base64') },
+        { format: 'bom', csv: 'reference,value,footprint,lcsc\nR1,10k,0603,C25804\n' },
+        { format: 'pnp', csv: 'Designator,Mid X,Mid Y,Layer,Rotation\nR1,1.0,2.0,Top,0\n' },
+      ],
+    });
+    expect(repExplicit4L.ok).toBe(false);
+    expect(repExplicit4L.verification.detectedLayerCount).toBe(4);
+    expect(repExplicit4L.verification.layerCountSource).toBe('explicit');
+
+    // Partial 4-layer Gerber (has G1, missing G2) auto-detects 4 layers and fails closed
+    const outPartial4L = makeTmp('ee-part-4l-');
+    const zipPartial4L = makeMinimalZip(['b.GTL', 'b.GBL', 'b.G1', 'b.GTS', 'b.GBS', 'b.GKO', 'b.DRL']);
+    const repPartial4L = buildExportBundle({
+      outputDir: outPartial4L,
+      source: 'live',
+      payloads: [
+        { format: 'gerber', fileName: 'gerber_4l.zip', base64: zipPartial4L.toString('base64') },
+        { format: 'bom', csv: 'reference,value,footprint,lcsc\nR1,10k,0603,C25804\n' },
+        { format: 'pnp', csv: 'Designator,Mid X,Mid Y,Layer,Rotation\nR1,1.0,2.0,Top,0\n' },
+      ],
+    });
+    expect(repPartial4L.ok).toBe(false);
+    expect(repPartial4L.verification.detectedLayerCount).toBe(4);
+    expect(repPartial4L.verification.layerCountSource).toBe('auto_detected');
+    expect(repPartial4L.errors.some((e) => e.includes('.G2'))).toBe(true);
+  });
 });

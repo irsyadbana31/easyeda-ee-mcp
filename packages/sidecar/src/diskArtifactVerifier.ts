@@ -92,6 +92,8 @@ export interface JlcpcbDirCheckResult {
   gerberEntries: string[];
   bomRowCount: number;
   pnpRowCount: number;
+  detectedLayerCount?: 2 | 4;
+  layerCountSource?: 'explicit' | 'auto_detected';
   errors: string[];
 }
 
@@ -100,7 +102,9 @@ export function verifyJlcpcbExportDir(
   opts: { layerCount?: 2 | 4 } = {},
 ): JlcpcbDirCheckResult {
   const errors: string[] = [];
-  const layerCount = opts.layerCount ?? 4;
+  const layerCountSource: 'explicit' | 'auto_detected' =
+    opts.layerCount !== undefined ? 'explicit' : 'auto_detected';
+  let effectiveLayerCount: 2 | 4 | undefined = opts.layerCount;
 
   if (!existsSync(dirPath)) {
     return {
@@ -109,6 +113,8 @@ export function verifyJlcpcbExportDir(
       gerberEntries: [],
       bomRowCount: 0,
       pnpRowCount: 0,
+      ...(effectiveLayerCount !== undefined ? { detectedLayerCount: effectiveLayerCount } : {}),
+      layerCountSource,
       errors: [`Export directory not found: ${dirPath}`],
     };
   }
@@ -138,11 +144,17 @@ export function verifyJlcpcbExportDir(
       if (!hasMatch([/\.GKO$/, /BOARDOUTLINE/])) errors.push('Gerber ZIP missing Board Outline (.GKO).');
       if (!hasMatch([/\.DRL$/, /DRILL/])) errors.push('Gerber ZIP missing Drill file (.DRL).');
 
-      if (layerCount === 4) {
-        if (!hasMatch([/\.G1$/, /\.GL2$/, /INNER1/, /INNERLAYER1/])) {
+      const hasInner1 = hasMatch([/\.G1$/, /\.GL2$/, /INNER1/, /INNERLAYER1/]);
+      const hasInner2 = hasMatch([/\.G2$/, /\.GL3$/, /INNER2/, /INNERLAYER2/]);
+      if (effectiveLayerCount === undefined) {
+        effectiveLayerCount = hasInner1 || hasInner2 ? 4 : 2;
+      }
+
+      if (effectiveLayerCount === 4) {
+        if (!hasInner1) {
           errors.push('4-layer Gerber ZIP missing Inner1 copper layer (.G1).');
         }
-        if (!hasMatch([/\.G2$/, /\.GL3$/, /INNER2/, /INNERLAYER2/])) {
+        if (!hasInner2) {
           errors.push('4-layer Gerber ZIP missing Inner2 copper layer (.G2).');
         }
       }
@@ -186,6 +198,8 @@ export function verifyJlcpcbExportDir(
     gerberEntries,
     bomRowCount,
     pnpRowCount,
+    ...(effectiveLayerCount !== undefined ? { detectedLayerCount: effectiveLayerCount } : {}),
+    layerCountSource,
     errors,
   };
 }

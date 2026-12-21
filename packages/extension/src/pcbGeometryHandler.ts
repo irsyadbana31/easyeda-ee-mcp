@@ -115,6 +115,26 @@ function extractPadDimensions(pad: unknown): {
     if (w !== undefined && w > 0 && h !== undefined && h > 0) {
       return { widthMil: w, heightMil: h, shape };
     }
+    if (shape === 'polygon' || Array.isArray(padTuple[1])) {
+      const pts = parsePointArray(padTuple[1]);
+      if (pts.length >= 2) {
+        let minX = Infinity;
+        let maxX = -Infinity;
+        let minY = Infinity;
+        let maxY = -Infinity;
+        for (const pt of pts) {
+          if (pt.xMil < minX) minX = pt.xMil;
+          if (pt.xMil > maxX) maxX = pt.xMil;
+          if (pt.yMil < minY) minY = pt.yMil;
+          if (pt.yMil > maxY) maxY = pt.yMil;
+        }
+        const pw = maxX - minX;
+        const ph = maxY - minY;
+        if (pw > 0 && ph > 0) {
+          return { widthMil: pw, heightMil: ph, shape: 'polygon' };
+        }
+      }
+    }
   }
 
   const shape = normalizePadShape(
@@ -742,31 +762,91 @@ export async function handleReadPcbGeometry(
     warnings.push('PCB_PrimitiveComponent.getAll unavailable');
   }
 
-  // Pads (resolve real component designators via ParentComponentPrimitiveId + per-component upgrade)
+  // Sort component IDs longest-first for deterministic `<compId><padId>` prefix matching
+  const compIdsDesc = Array.from(compIdToRef.keys())
+    .filter((cid) => cid.length >= 4)
+    .sort((a, b) => b.length - a.length);
+
+  const matchParentIdByPrefix = (padId: string | undefined): string | undefined => {
+    if (!padId) return undefined;
+    for (const cid of compIdsDesc) {
+      if (padId.length > cid.length && padId.startsWith(cid)) {
+        return cid;
+      }
+    }
+    return undefined;
+  };
+
+  // Pads (resolve real component designators via ParentComponentPrimitiveId, <compId><padId> prefix, and per-component fallback)
   const pads: PcbLivePadGeometry[] = [];
   const padById = new Map<string, PcbLivePadGeometry>();
+  const padNumFallbackIds = new Set<PcbLivePadGeometry>();
   let rawPadCount = 0;
   let skippedPadCount = 0;
   let resolvedByParentState = 0;
+  let resolvedByPrefix = 0;
   let resolvedByCompApi = 0;
+  let resolvedByCompPads = 0;
+  let upgradedPadCount = 0;
+  let compFallbackSkipped = 0;
+
+  const readExplicitPadNumber = (rawPad: unknown): string | undefined => {
+    const padNumRaw =
+      safeReadState(rawPad, 'PadNumber') ??
+      safeReadState(rawPad, 'Number') ??
+      safeReadState(rawPad, 'PinNumber') ??
+      safeReadState(rawPad, 'Name');
+    if (padNumRaw === undefined || padNumRaw === null) return undefined;
+    const trimmed = String(padNumRaw).trim();
+    return trimmed ? trimmed : undefined;
+  };
 
   const pushRawPad = (
     rawPad: unknown,
     fallbackCompRef?: string,
     fallbackCompLayer?: 'top' | 'bottom',
     idx = 0,
+    source: 'padAll' | 'compApi' | 'compPads' = 'padAll',
+    fallbackCompId?: string,
   ) => {
     rawPadCount++;
-    const id = extractPrimitiveId(rawPad);
-    if (id && padById.has(id)) {
-      // Upgrade previously inserted FREE_PAD_* entry if per-component lookup reveals real designator
-      const existing = padById.get(id)!;
+    const rawId = extractPrimitiveId(rawPad);
+    const prefixedId =
+      rawId && fallbackCompId && !rawId.startsWith(fallbackCompId)
+        ? `${fallbackCompId}${rawId}`
+        : undefined;
+    const existing =
+      (rawId ? padById.get(rawId) : undefined) ??
+      (prefixedId ? padById.get(prefixedId) : undefined);
+
+    if (existing) {
+      let didUpgrade = false;
       if (fallbackCompRef && existing.componentRef.startsWith('FREE_PAD_')) {
         existing.componentRef = fallbackCompRef;
         if (!existing.throughHole && existing.layer !== 'multi' && fallbackCompLayer) {
           existing.layer = fallbackCompLayer;
         }
-        resolvedByCompApi++;
+        didUpgrade = true;
+      }
+      const incomingNetRaw = safeReadState(rawPad, 'Net');
+      if (
+        (!existing.net || !existing.net.trim()) &&
+        typeof incomingNetRaw === 'string' &&
+        incomingNetRaw.trim()
+      ) {
+        existing.net = incomingNetRaw.trim();
+        didUpgrade = true;
+      }
+      const incomingPadNum = readExplicitPadNumber(rawPad);
+      if (incomingPadNum && (padNumFallbackIds.has(existing) || !existing.padNumber.trim())) {
+        existing.padNumber = incomingPadNum;
+        padNumFallbackIds.delete(existing);
+        didUpgrade = true;
+      }
+      if (didUpgrade) {
+        upgradedPadCount++;
+        if (source === 'compPads') resolvedByCompPads++;
+        else if (source === 'compApi') resolvedByCompApi++;
       }
       skippedPadCount++;
       return;
@@ -776,44 +856,52 @@ export async function handleReadPcbGeometry(
     const y = num(safeReadState(rawPad, 'Y'));
     if (x === undefined || y === undefined) {
       skippedPadCount++;
+      if (source !== 'padAll') compFallbackSkipped++;
       return;
     }
 
     const { widthMil, heightMil, shape } = extractPadDimensions(rawPad);
     if (widthMil <= 0 || heightMil <= 0) {
       skippedPadCount++;
+      if (source !== 'padAll') compFallbackSkipped++;
       return;
     }
 
-    // EasyEDA Pro IPCB_PrimitiveComponentPad exposes getState_ParentComponentPrimitiveId()
+    // EasyEDA Pro IPCB_PrimitiveComponentPad exposes getState_ParentComponentPrimitiveId() on some builds,
+    // and encodes `<compId><padId>` in primitiveId on 4.1.128 when the parent field is absent.
     const parentIdRaw =
       safeReadState(rawPad, 'ParentComponentPrimitiveId') ??
       safeReadState(rawPad, 'ComponentPrimitiveId') ??
       safeReadState(rawPad, 'ParentPrimitiveId') ??
-      safeReadState(rawPad, 'FootprintPrimitiveId');
-    const parentId = typeof parentIdRaw === 'string' ? parentIdRaw : undefined;
+      safeReadState(rawPad, 'FootprintPrimitiveId') ??
+      safeReadState(rawPad, 'ParentId');
+    const explicitParentId = typeof parentIdRaw === 'string' ? parentIdRaw : undefined;
+    const prefixParentId = !explicitParentId ? matchParentIdByPrefix(rawId) : undefined;
+    const parentId = explicitParentId ?? prefixParentId ?? fallbackCompId;
     const directRefRaw =
       safeReadState(rawPad, 'ComponentDesignator') ?? safeReadState(rawPad, 'Designator');
     const refFromDirect =
       typeof directRefRaw === 'string' && directRefRaw.trim() ? directRefRaw.trim() : undefined;
-    const refFromParent = parentId ? compIdToRef.get(parentId) : undefined;
-    if (refFromDirect || refFromParent) {
+    const refFromExplicitParent = explicitParentId ? compIdToRef.get(explicitParentId) : undefined;
+    const refFromPrefix = prefixParentId ? compIdToRef.get(prefixParentId) : undefined;
+    if (refFromDirect || refFromExplicitParent) {
       resolvedByParentState++;
+    } else if (refFromPrefix) {
+      resolvedByPrefix++;
     } else if (fallbackCompRef) {
-      resolvedByCompApi++;
+      if (source === 'compPads') resolvedByCompPads++;
+      else resolvedByCompApi++;
     }
+    const id = rawId ?? (fallbackCompId && readExplicitPadNumber(rawPad) ? `${fallbackCompId}:${readExplicitPadNumber(rawPad)}` : undefined);
     const componentRef =
-      refFromDirect || refFromParent || fallbackCompRef || `FREE_PAD_${id ?? idx + 1}`;
+      refFromDirect ||
+      refFromExplicitParent ||
+      refFromPrefix ||
+      fallbackCompRef ||
+      `FREE_PAD_${id ?? idx + 1}`;
 
-    const padNumRaw =
-      safeReadState(rawPad, 'PadNumber') ??
-      safeReadState(rawPad, 'Number') ??
-      safeReadState(rawPad, 'PinNumber') ??
-      safeReadState(rawPad, 'Name');
-    const padNumber =
-      padNumRaw !== undefined && String(padNumRaw).trim()
-        ? String(padNumRaw).trim()
-        : String(idx + 1);
+    const explicitPadNum = readExplicitPadNumber(rawPad);
+    const padNumber = explicitPadNum ?? String(idx + 1);
 
     const netRaw = safeReadState(rawPad, 'Net');
     const rawLayer =
@@ -846,24 +934,29 @@ export async function handleReadPcbGeometry(
       ...(pasteExpRaw !== undefined ? { pasteExpansionMil: pasteExpRaw } : {}),
       ...(typeof hasPasteRaw === 'boolean' ? { hasPaste: hasPasteRaw } : {}),
     };
-    if (id) padById.set(id, padEntry);
+    if (!explicitPadNum) padNumFallbackIds.add(padEntry);
+    if (rawId) padById.set(rawId, padEntry);
+    if (prefixedId) padById.set(prefixedId, padEntry);
+    if (id && id !== rawId) padById.set(id, padEntry);
     pads.push(padEntry);
   };
 
   if (apiProbes.pcb_PrimitivePad) {
     const rawPads = (await eda.pcb_PrimitivePad!.getAll!().catch(() => [])) ?? [];
-    rawPads.forEach((p, i) => pushRawPad(p, undefined, undefined, i));
+    rawPads.forEach((p, i) => pushRawPad(p, undefined, undefined, i, 'padAll'));
   } else {
     warnings.push('PCB_PrimitivePad.getAll unavailable');
   }
 
-  // Per-component lookup upgrades FREE_PAD_* entries via getAllPadsByPrimitiveId() or comp.getAllPins()
+  // Per-component lookup upgrades FREE_PAD_*/missing-net/fallback-padNumber entries via
+  // getAllPadsByPrimitiveId(), comp.getAllPins(), or comp.pads / getState_Pads().
   const getCompPads = eda.pcb_PrimitiveComponent?.getAllPadsByPrimitiveId;
   for (const c of rawComps) {
     const cid = extractPrimitiveId(c);
     const ref = cid ? compIdToRef.get(cid) : undefined;
     const layer = cid ? compIdToLayer.get(cid) : undefined;
     let compPads: unknown[] = [];
+    let compSource: 'compApi' | 'compPads' = 'compApi';
     if (cid && typeof getCompPads === 'function') {
       compPads = (await getCompPads.call(eda.pcb_PrimitiveComponent, cid).catch(() => [])) ?? [];
     }
@@ -876,13 +969,20 @@ export async function handleReadPcbGeometry(
       compPads =
         (await (c as { getAllPins: () => Promise<unknown[]> }).getAllPins().catch(() => [])) ?? [];
     }
-    compPads.forEach((p, i) => pushRawPad(p, ref, layer, i));
+    if (compPads.length === 0) {
+      const inlinePads = safeReadState(c, 'Pads');
+      if (Array.isArray(inlinePads) && inlinePads.length > 0) {
+        compPads = inlinePads;
+        compSource = 'compPads';
+      }
+    }
+    compPads.forEach((p, i) => pushRawPad(p, ref, layer, i, compSource, cid));
   }
 
   const unresolvedFreePads = pads.filter((p) => p.componentRef.startsWith('FREE_PAD_')).length;
   if (pads.length > 0) {
     notes.push(
-      `padRefResolution: state=${resolvedByParentState}, compApi=${resolvedByCompApi}, unresolved=${unresolvedFreePads}`,
+      `padRefResolution: state=${resolvedByParentState}, prefix=${resolvedByPrefix}, compApi=${resolvedByCompApi}, compPads=${resolvedByCompPads}, upgraded=${upgradedPadCount}, compFallbackSkipped=${compFallbackSkipped}, unresolved=${unresolvedFreePads}`,
     );
   }
   rawVsClean.pads = { raw: rawPadCount, kept: pads.length, skipped: skippedPadCount };
