@@ -324,4 +324,145 @@ describe('Phase 13.2 + 13.3 PCB batch ops & save capabilities', () => {
     expect(res.exported).toBe(false);
     expect(res.apiPresent.getPdfFile).toBe(false);
   });
+
+  it('BUG-2: falls back to pcb_PrimitivePad.getAll when getAllPadsByPrimitiveId is absent', async () => {
+    const mock = createMockPcbEda();
+    // Simulate EasyEDA Pro 4.1.128 where getAllPadsByPrimitiveId is undefined
+    delete mock.eda.pcb_PrimitiveComponent!.getAllPadsByPrimitiveId;
+    // Remap parentId -> parentComponentPrimitiveId on pads
+    for (const p of mock.pads.values()) {
+      p.parentComponentPrimitiveId = p.parentId;
+    }
+
+    const okCount = (await handleBridgeRequest(mock.eda, 'pcb.batch_apply', {
+      dryRun: true,
+      ops: [{ op: 'swap_bom_code', ref: 'D1', lcsc: 'C84256', expectedPadCount: 2 }],
+    })) as Record<string, unknown>;
+    expect(okCount.ok).toBe(true);
+
+    const badCount = (await handleBridgeRequest(mock.eda, 'pcb.batch_apply', {
+      dryRun: true,
+      ops: [{ op: 'swap_bom_code', ref: 'D1', lcsc: 'C84256', expectedPadCount: 4 }],
+    })) as Record<string, unknown>;
+    expect(badCount.ok).toBe(false);
+    expect((badCount.results as Array<{ error?: string }>)[0].error).toContain('PAD_COUNT_MISMATCH');
+
+    const replaced = (await handleBridgeRequest(mock.eda, 'pcb.batch_apply', {
+      ops: [
+        {
+          op: 'replace_footprint',
+          ref: 'U9',
+          device: { libraryUuid: 'lib1', uuid: 'wroom02' },
+          pinRemap: { '1': 'A', '2': 'B' },
+        },
+      ],
+    })) as Record<string, unknown>;
+    expect(replaced.ok).toBe(true);
+    const data = (replaced.results as Array<{ data?: { remappedPads?: string[] } }>)[0].data;
+    expect(data?.remappedPads).toHaveLength(2);
+    expect(mock.pads.get('new_1_pA')?.net).toBe('3V3');
+    expect(mock.pads.get('new_1_pB')?.net).toBe('GND');
+
+    // Fail closed when NO pad API exists at all
+    delete mock.eda.pcb_PrimitivePad!.getAll;
+    const noApi = (await handleBridgeRequest(mock.eda, 'pcb.batch_apply', {
+      dryRun: true,
+      ops: [
+        {
+          op: 'replace_footprint',
+          ref: 'D1',
+          device: { libraryUuid: 'lib1', uuid: 'dfn' },
+          pinRemap: { '1': 'A', '2': 'B' },
+        },
+      ],
+    })) as Record<string, unknown>;
+    expect(noApi.ok).toBe(false);
+    expect((noApi.results as Array<{ error?: string }>)[0].error).toContain('PAD_API_UNAVAILABLE');
+  });
+
+  it('BUG-3: cleanup_silk moves NameX/NameY designators or throws FOOTPRINT_DESIGNATOR_UNSUPPORTED_RUNTIME', async () => {
+    const mock = createMockPcbEda();
+    // Clear standalone strings so D1/U9 are footprint-bound only
+    mock.strings.clear();
+    // Give D1 NameX/NameY, leave U9 without designator coords
+    mock.comps.get('c1')!.nameX = 100;
+    mock.comps.get('c1')!.nameY = 260;
+
+    const moveOk = (await handleBridgeRequest(mock.eda, 'pcb.batch_apply', {
+      ops: [
+        {
+          op: 'cleanup_silk',
+          minPadClearanceMil: 6,
+          moves: [{ ref: 'D1', x: 100, y: 310, rotation: 90 }],
+        },
+      ],
+    })) as Record<string, unknown>;
+    expect(moveOk.ok).toBe(true);
+    expect(mock.comps.get('c1')?.nameY).toBe(310);
+    expect(mock.comps.get('c1')?.nameRotation).toBe(90);
+
+    const unsupported = (await handleBridgeRequest(mock.eda, 'pcb.batch_apply', {
+      dryRun: true,
+      ops: [
+        {
+          op: 'cleanup_silk',
+          moves: [{ ref: 'U9', x: 500, y: 700 }],
+        },
+      ],
+    })) as Record<string, unknown>;
+    expect(unsupported.ok).toBe(false);
+    expect((unsupported.results as Array<{ error?: string }>)[0].error).toContain(
+      'FOOTPRINT_DESIGNATOR_UNSUPPORTED_RUNTIME',
+    );
+  });
+
+  it('BUG-4: export.fab skips binary xlsx PnP for CSV fallback, falls back BOM to PCB, and encodes Gerber without Buffer', async () => {
+    const mock = createMockPcbEda();
+    const xlsxBytes = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0xff, 0xfe]);
+    mock.eda.pcb_ManufactureData = {
+      getPickAndPlaceFile: async () => ({
+        name: 'Pick_Place',
+        size: xlsxBytes.length,
+        arrayBuffer: async () => xlsxBytes.buffer.slice(0),
+        text: async () => 'CORRUPT_SHOULD_NOT_BE_CALLED',
+      }),
+      getGerberFile: async () => ({
+        name: 'gerber_out',
+        size: xlsxBytes.length,
+        arrayBuffer: async () => xlsxBytes.buffer.slice(0),
+      }),
+    };
+
+    const pnpRes = (await handleBridgeRequest(mock.eda, 'export.fab', { format: 'pnp' })) as {
+      format: string;
+      source: string;
+      nativeXlsxSkipped?: boolean;
+      csv: string;
+    };
+    expect(pnpRes.format).toBe('pnp');
+    expect(pnpRes.source).toBe('pcb_components_fallback');
+    expect(pnpRes.nativeXlsxSkipped).toBe(true);
+    expect(pnpRes.csv).toContain('Designator,Mid X,Mid Y,Layer,Rotation');
+    expect(pnpRes.csv).toContain('"D1"');
+
+    const bomRes = (await handleBridgeRequest(mock.eda, 'export.fab', { format: 'bom' })) as {
+      format: string;
+      source: string;
+      csv: string;
+    };
+    expect(bomRes.format).toBe('bom');
+    expect(bomRes.source).toBe('pcb_components_fallback');
+    expect(bomRes.csv).toContain('reference,value,footprint,lcsc,mpn');
+    expect(bomRes.csv).toContain('C268450');
+
+    const gerberRes = (await handleBridgeRequest(mock.eda, 'export.fab', { format: 'gerber' })) as {
+      format: string;
+      exported: boolean;
+      fileName: string;
+      base64: string;
+    };
+    expect(gerberRes.exported).toBe(true);
+    expect(gerberRes.fileName).toBe('gerber_out.zip');
+    expect(Buffer.from(gerberRes.base64, 'base64')).toEqual(Buffer.from(xlsxBytes));
+  });
 });

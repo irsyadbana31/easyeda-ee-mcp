@@ -111,35 +111,71 @@ export async function handleBridgeRequest(
             const raw = await eda.sch_ManufactureData.getBomFile();
             const serialized = await serializeExportFile(raw, 'bom');
             if (
-              (typeof serialized.text === 'string' && serialized.text.trim().length > 0) ||
-              (typeof serialized.sizeBytes === 'number' && serialized.sizeBytes > 0)
+              !serialized.isBinaryZip &&
+              typeof serialized.text === 'string' &&
+              serialized.text.trim().length > 0
             ) {
               return { format, ...serialized };
             }
           } catch {
-            // Fall through to schematic component table fallback
+            // Fall through to schematic/PCB component table fallback
           }
         }
         if (eda.sch_PrimitiveComponent?.getAll) {
-          const rawComps = await eda.sch_PrimitiveComponent.getAll();
-          const comps = rawComps.map(normalizeComponent).filter((c) => c.designator || c.name);
-          const csvRows = [
-            'reference,value,lcsc,mpn',
-            ...comps.map(
-              (c) =>
-                `"${(c.designator ?? '').replace(/"/g, '""')}","${(c.name ?? '').replace(/"/g, '""')}","${(c.supplierId ?? '').replace(/"/g, '""')}","${(c.manufacturerId ?? '').replace(/"/g, '""')}"`,
-            ),
-          ];
-          return {
-            format,
-            source: 'schematic_components_fallback',
-            rowCount: comps.length,
-            csv: csvRows.join('\n'),
-          };
+          try {
+            const rawComps = await eda.sch_PrimitiveComponent.getAll();
+            const comps = rawComps.map(normalizeComponent).filter((c) => c.designator || c.name);
+            if (comps.length > 0) {
+              const csvRows = [
+                'reference,value,footprint,lcsc,mpn',
+                ...comps.map((c) => {
+                  const rawMatch = rawComps.find((r) => String(safeReadState(r, 'Designator') ?? '') === c.designator);
+                  const fp = String(
+                    safeReadState(rawMatch, 'FootprintName') ??
+                      safeReadState(rawMatch, 'Footprint') ??
+                      '',
+                  );
+                  return `"${(c.designator ?? '').replace(/"/g, '""')}","${(c.name ?? '').replace(/"/g, '""')}","${fp.replace(/"/g, '""')}","${(c.supplierId ?? '').replace(/"/g, '""')}","${(c.manufacturerId ?? '').replace(/"/g, '""')}"`;
+                }),
+              ];
+              return {
+                format,
+                source: 'schematic_components_fallback',
+                rowCount: comps.length,
+                csv: csvRows.join('\n'),
+              };
+            }
+          } catch {
+            // Fall through to PCB component fallback
+          }
+        }
+        if (eda.pcb_PrimitiveComponent?.getAll) {
+          const rawComps = await eda.pcb_PrimitiveComponent.getAll();
+          const rows: string[] = [];
+          for (const c of rawComps) {
+            const des = safeReadState(c, 'Designator');
+            if (typeof des !== 'string' || !des.trim()) continue;
+            const val = String(safeReadState(c, 'Value') ?? safeReadState(c, 'Name') ?? '');
+            const fp = String(safeReadState(c, 'FootprintName') ?? safeReadState(c, 'Footprint') ?? '');
+            const lcsc = String(safeReadState(c, 'SupplierId') ?? '');
+            const mpn = String(safeReadState(c, 'ManufacturerId') ?? '');
+            rows.push(
+              `"${des.trim().replace(/"/g, '""')}","${val.replace(/"/g, '""')}","${fp.replace(/"/g, '""')}","${lcsc.replace(/"/g, '""')}","${mpn.replace(/"/g, '""')}"`,
+            );
+          }
+          if (rows.length > 0) {
+            return {
+              format,
+              source: 'pcb_components_fallback',
+              rowCount: rows.length,
+              csv: ['reference,value,footprint,lcsc,mpn', ...rows].join('\n'),
+            };
+          }
         }
         throw new Error('Export format "bom" API unavailable');
       }
       if (format === 'pnp') {
+        let nativeXlsxSkipped = false;
         const pnpFn =
           eda.pcb_ManufactureData?.getPickAndPlaceFile?.bind(eda.pcb_ManufactureData) ??
           eda.pcb_ManufactureData?.getCoordinateFile?.bind(eda.pcb_ManufactureData);
@@ -147,10 +183,9 @@ export async function handleBridgeRequest(
           try {
             const raw = await pnpFn();
             const serialized = await serializeExportFile(raw, 'pnp');
-            if (
-              (typeof serialized.text === 'string' && serialized.text.trim().length > 0) ||
-              (typeof serialized.sizeBytes === 'number' && serialized.sizeBytes > 0)
-            ) {
+            if (serialized.isBinaryZip === true) {
+              nativeXlsxSkipped = true;
+            } else if (typeof serialized.text === 'string' && serialized.text.trim().length > 0) {
               return { format, ...serialized };
             }
           } catch {
@@ -178,6 +213,7 @@ export async function handleBridgeRequest(
           return {
             format,
             source: 'pcb_components_fallback',
+            ...(nativeXlsxSkipped ? { nativeXlsxSkipped: true } : {}),
             rowCount: rows.length,
             csv: ['Designator,Mid X,Mid Y,Layer,Rotation', ...rows].join('\n'),
           };
@@ -234,9 +270,19 @@ export async function handleBridgeRequest(
         }
       }
       if (format === 'gerber' && eda.pcb_ManufactureData?.getGerberFile) {
+        const serialized = await serializeExportFile(await eda.pcb_ManufactureData.getGerberFile(), 'gerber');
+        const hasBase64 = typeof serialized.base64 === 'string' && serialized.base64.length > 0;
+        if (!hasBase64) {
+          return {
+            format: 'gerber',
+            exported: false,
+            error: 'getGerberFile returned empty payload',
+          };
+        }
         return {
           format,
-          ...(await serializeExportFile(await eda.pcb_ManufactureData.getGerberFile(), 'gerber')),
+          exported: true,
+          ...serialized,
         };
       }
       throw new Error(`Export format "${format}" API unavailable`);

@@ -368,6 +368,38 @@ async function runPostBatchHook(
   };
 }
 
+async function getPadsForComponent(
+  eda: EdaRuntime,
+  componentId: string,
+): Promise<{ pads: unknown[]; available: boolean; source?: string }> {
+  const pcbComp = eda.pcb_PrimitiveComponent;
+  if (pcbComp?.getAllPadsByPrimitiveId) {
+    const pads = await pcbComp.getAllPadsByPrimitiveId(componentId);
+    return { pads, available: true, source: 'pcb_PrimitiveComponent.getAllPadsByPrimitiveId' };
+  }
+  if (pcbComp?.get) {
+    const comp = await pcbComp.get(componentId).catch(() => null);
+    if (comp && typeof (comp as { getAllPins?: () => Promise<unknown[]> }).getAllPins === 'function') {
+      const pads = await (comp as { getAllPins: () => Promise<unknown[]> }).getAllPins();
+      return { pads, available: true, source: 'comp.getAllPins' };
+    }
+  }
+  if (eda.pcb_PrimitivePad?.getAll) {
+    const allPads = await eda.pcb_PrimitivePad.getAll();
+    const matched = allPads.filter((p) => {
+      const pid =
+        safeReadState(p, 'ParentComponentPrimitiveId') ??
+        safeReadState(p, 'ComponentPrimitiveId') ??
+        safeReadState(p, 'ParentPrimitiveId') ??
+        safeReadState(p, 'FootprintPrimitiveId') ??
+        safeReadState(p, 'ParentId');
+      return typeof pid === 'string' && pid === componentId;
+    });
+    return { pads: matched, available: true, source: 'pcb_PrimitivePad.getAll' };
+  }
+  return { pads: [], available: false };
+}
+
 export async function handlePcbBatchApply(
   eda: EdaRuntime,
   params?: Record<string, unknown>,
@@ -516,15 +548,15 @@ export async function handlePcbBatchApply(
           if (!dryRun && !pcbComp.modify) throw new Error('PCB_PrimitiveComponent.modify unavailable');
           const targetId = await resolveCompId(op.id, op.ref);
           if (op.expectedPadCount !== undefined) {
-            if (!pcbComp.getAllPadsByPrimitiveId) {
+            const padRes = await getPadsForComponent(eda, targetId);
+            if (!padRes.available) {
               throw new Error(
-                'PCB_PrimitiveComponent.getAllPadsByPrimitiveId unavailable to verify expectedPadCount',
+                'PAD_API_UNAVAILABLE: cannot verify expectedPadCount (no getAllPadsByPrimitiveId, comp.getAllPins, or pcb_PrimitivePad.getAll)',
               );
             }
-            const pads = await pcbComp.getAllPadsByPrimitiveId(targetId);
-            if (pads.length !== op.expectedPadCount) {
+            if (padRes.pads.length !== op.expectedPadCount) {
               throw new Error(
-                `PAD_COUNT_MISMATCH: ${op.ref ?? targetId} has ${pads.length} pad(s), expected ${op.expectedPadCount}`,
+                `PAD_COUNT_MISMATCH: ${op.ref ?? targetId} has ${padRes.pads.length} pad(s), expected ${op.expectedPadCount} (via ${padRes.source})`,
               );
             }
           }
@@ -605,9 +637,13 @@ export async function handlePcbBatchApply(
           const targetRot = op.rotation ?? oldRot;
           const targetLayer = op.layer ?? oldLayer;
 
-          const oldPads = pcbComp.getAllPadsByPrimitiveId
-            ? await pcbComp.getAllPadsByPrimitiveId(oldId)
-            : [];
+          const oldPadRes = await getPadsForComponent(eda, oldId);
+          if (!oldPadRes.available) {
+            throw new Error(
+              'PAD_API_UNAVAILABLE: cannot read old component pads for pinRemap (refusing silent net loss)',
+            );
+          }
+          const oldPads = oldPadRes.pads;
           const oldPadNets = new Map<string, string>();
           for (const p of oldPads) {
             const pNum = String(safeReadState(p, 'PadNumber') ?? '').trim();
@@ -685,9 +721,8 @@ export async function handlePcbBatchApply(
 
           const remappedPads: string[] = [];
           const unremappedPads: string[] = [];
-          const newPads = pcbComp.getAllPadsByPrimitiveId
-            ? await pcbComp.getAllPadsByPrimitiveId(newId)
-            : [];
+          const newPadRes = await getPadsForComponent(eda, newId);
+          const newPads = newPadRes.pads;
           const newPadByNum = new Map<string, string>();
           for (const np of newPads) {
             const npNum = String(safeReadState(np, 'PadNumber') ?? '').trim();
@@ -760,25 +795,87 @@ export async function handlePcbBatchApply(
           }
 
           let allStrings: unknown[] | null = null;
-          const findStringByRef = async (ref: string): Promise<{ id: string; raw: unknown } | null> => {
+          let allCompsCache: unknown[] | null = null;
+          const loadComps = async (): Promise<unknown[]> => {
+            if (!allCompsCache) {
+              allCompsCache = eda.pcb_PrimitiveComponent?.getAll
+                ? await eda.pcb_PrimitiveComponent.getAll()
+                : [];
+            }
+            return allCompsCache;
+          };
+          const findStringOrDesignatorByRef = async (
+            ref: string,
+          ): Promise<
+            | { target: 'string'; id: string; raw: unknown }
+            | { target: 'component_designator'; id: string; raw: unknown; xKey: string; yKey: string }
+            | null
+          > => {
             if (!allStrings) {
               allStrings = pcbStr.getAll ? await pcbStr.getAll() : [];
             }
             const refU = ref.trim().toUpperCase();
+            const comps = await loadComps();
+            let matchedComp: { id: string; raw: unknown } | null = null;
+            for (const c of comps) {
+              const des = String(safeReadState(c, 'Designator') ?? '').trim().toUpperCase();
+              const cid = extractPrimitiveId(c);
+              if (cid && des === refU) {
+                matchedComp = { id: cid, raw: c };
+                break;
+              }
+            }
+
             for (const s of allStrings) {
               const txt = String(safeReadState(s, 'Text') ?? safeReadState(s, 'Content') ?? '')
                 .trim()
                 .toUpperCase();
+              const compDes = String(safeReadState(s, 'ComponentDesignator') ?? '')
+                .trim()
+                .toUpperCase();
+              const parentIdRaw =
+                safeReadState(s, 'ComponentPrimitiveId') ?? safeReadState(s, 'ParentPrimitiveId');
               const sid = extractPrimitiveId(s);
-              if (sid && txt === refU) return { id: sid, raw: s };
+              if (
+                sid &&
+                (txt === refU ||
+                  compDes === refU ||
+                  (matchedComp && typeof parentIdRaw === 'string' && parentIdRaw === matchedComp.id))
+              ) {
+                return { target: 'string', id: sid, raw: s };
+              }
+            }
+
+            if (matchedComp) {
+              const hasNameXY =
+                safeReadState(matchedComp.raw, 'NameX') !== undefined ||
+                safeReadState(matchedComp.raw, 'NameY') !== undefined;
+              const hasDesXY =
+                safeReadState(matchedComp.raw, 'DesignatorX') !== undefined ||
+                safeReadState(matchedComp.raw, 'DesignatorY') !== undefined;
+              if (eda.pcb_PrimitiveComponent?.modify && (hasNameXY || hasDesXY)) {
+                return {
+                  target: 'component_designator',
+                  id: matchedComp.id,
+                  raw: matchedComp.raw,
+                  xKey: hasNameXY ? 'nameX' : 'designatorX',
+                  yKey: hasNameXY ? 'nameY' : 'designatorY',
+                };
+              }
+              throw new Error(
+                `FOOTPRINT_DESIGNATOR_UNSUPPORTED_RUNTIME: component "${ref}" exists, but EasyEDA runtime does not expose its footprint-bound designator as a movable PCB_PrimitiveString or NameX/NameY property`,
+              );
             }
             return null;
           };
 
           const resolvedMoves: Array<{
             move: (typeof op.moves)[number];
+            target: 'string' | 'component_designator';
             id: string;
             raw: unknown;
+            xKey?: string;
+            yKey?: string;
             effectiveLayer: number;
           }> = [];
           const violations: string[] = [];
@@ -786,12 +883,20 @@ export async function handlePcbBatchApply(
           for (const move of op.moves) {
             let sid = move.id;
             let raw: unknown = null;
+            let target: 'string' | 'component_designator' = 'string';
+            let xKey: string | undefined;
+            let yKey: string | undefined;
             if (!sid) {
               if (!move.ref) throw new Error('cleanup_silk move requires id or ref');
-              const hit = await findStringByRef(move.ref);
+              const hit = await findStringOrDesignatorByRef(move.ref);
               if (!hit) throw new Error(`PCB silk string for ref "${move.ref}" not found`);
+              target = hit.target;
               sid = hit.id;
               raw = hit.raw;
+              if (hit.target === 'component_designator') {
+                xKey = hit.xKey;
+                yKey = hit.yKey;
+              }
             } else if (pcbStr.get) {
               raw = await pcbStr.get(sid).catch(() => null);
             }
@@ -815,7 +920,7 @@ export async function handlePcbBatchApply(
                 break;
               }
             }
-            resolvedMoves.push({ move, id: sid, raw, effectiveLayer });
+            resolvedMoves.push({ move, target, id: sid, raw, xKey, yKey, effectiveLayer });
           }
 
           if (violations.length > 0 && abortOnViolation) {
@@ -836,6 +941,38 @@ export async function handlePcbBatchApply(
 
           const movedUndo: Array<() => Promise<void>> = [];
           for (const item of resolvedMoves) {
+            if (item.target === 'component_designator') {
+              const xK = item.xKey!;
+              const yK = item.yKey!;
+              const rotKey = xK === 'nameX' ? 'nameRotation' : 'designatorRotation';
+              const visKey = xK === 'nameX' ? 'nameVisible' : 'designatorVisible';
+              const prevX = safeReadState(item.raw, xK.charAt(0).toUpperCase() + xK.slice(1));
+              const prevY = safeReadState(item.raw, yK.charAt(0).toUpperCase() + yK.slice(1));
+              const prevRot = safeReadState(item.raw, rotKey.charAt(0).toUpperCase() + rotKey.slice(1));
+              const prevVis = safeReadState(item.raw, visKey.charAt(0).toUpperCase() + visKey.slice(1));
+              const prevProps: Record<string, unknown> = {
+                ...(prevX !== undefined ? { [xK]: prevX } : {}),
+                ...(prevY !== undefined ? { [yK]: prevY } : {}),
+                ...(prevRot !== undefined ? { [rotKey]: prevRot } : {}),
+                ...(prevVis !== undefined ? { [visKey]: prevVis } : {}),
+              };
+              const nextProps: Record<string, unknown> = {
+                [xK]: item.move.x,
+                [yK]: item.move.y,
+                ...(item.move.rotation !== undefined ? { [rotKey]: item.move.rotation } : {}),
+                ...(item.move.visible !== undefined ? { [visKey]: item.move.visible } : {}),
+              };
+              const modRes = await eda.pcb_PrimitiveComponent!.modify!(item.id, nextProps);
+              if (modRes === false) {
+                throw new Error(`PCB_PrimitiveComponent.modify(${item.id}) designator move returned false`);
+              }
+              if (Object.keys(prevProps).length > 0) {
+                movedUndo.push(async () => {
+                  await eda.pcb_PrimitiveComponent!.modify!(item.id, prevProps);
+                });
+              }
+              continue;
+            }
             const prevProps = item.raw
               ? {
                   text: safeReadState(item.raw, 'Text') ?? safeReadState(item.raw, 'Content'),

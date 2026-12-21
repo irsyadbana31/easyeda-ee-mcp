@@ -99,4 +99,53 @@ USBC1.B12 U1.2
     expect(res.parity.matched).toBe(false);
     expect(res.diagnostics.some((d) => d.code === 'PCB_SCH_NETLIST_SHORT')).toBe(true);
   });
+
+  it('expands separator-less Board A USBC1 tokens (A1B12, B1A12, A4B9, B4A9) symmetrically', () => {
+    const asc = `
+*NET*
+*SIGNAL* GND
+USBC1.A1B12 USBC1.B1A12 U1.1
+*SIGNAL* +5V_USB
+USBC1.A4B9 USBC1.B4A9 U1.2
+*END*
+`;
+    const pcbPads = [
+      makePad('USBC1', 'A1', 'GND'),
+      makePad('USBC1', 'B12', 'GND'),
+      makePad('USBC1', 'B1', 'GND'),
+      makePad('USBC1', 'A12', 'GND'),
+      makePad('USBC1', 'A4', '+5V_USB'),
+      makePad('USBC1', 'B9', '+5V_USB'),
+      makePad('USBC1', 'B4', '+5V_USB'),
+      makePad('USBC1', 'A9', '+5V_USB'),
+      makePad('U1', '1', 'GND'),
+      makePad('U1', '2', '+5V_USB'),
+    ];
+    const res = diffPadsNetlistAgainstPcbPads(asc, pcbPads);
+    expect(res.parity.matched).toBe(true);
+    expect(res.diagnostics).toHaveLength(0);
+    expect(res.parity.compoundPadsExpanded).toEqual([
+      'USBC1.A1B12->[A1,B12]',
+      'USBC1.A4B9->[A4,B9]',
+      'USBC1.B1A12->[B1,A12]',
+      'USBC1.B4A9->[B4,A9]',
+    ]);
+  });
+
+  it('keeps unknown separator-less compound token (A1B99) fail-closed', () => {
+    const asc = `
+*NET*
+*SIGNAL* GND
+USBC1.A1B99 U1.1
+*END*
+`;
+    const pcbPads = [
+      makePad('USBC1', 'A1', 'GND'),
+      makePad('USBC1', 'B12', 'GND'),
+      makePad('U1', '1', 'GND'),
+    ];
+    const res = diffPadsNetlistAgainstPcbPads(asc, pcbPads);
+    expect(res.parity.matched).toBe(false);
+    expect(res.parity.compoundPadsExpanded).toBeUndefined();
+  });
 });

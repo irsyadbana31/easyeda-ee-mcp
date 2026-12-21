@@ -173,16 +173,26 @@ function expandCompoundPin(
   counterpartPinsForRef: Set<string> | undefined,
   expandedLog: Set<string>,
 ): string[] {
-  if (!counterpartPinsForRef || !/[_/+,]/.test(padNumU)) {
+  if (!counterpartPinsForRef || counterpartPinsForRef.has(padNumU)) {
     return [padNumU];
   }
-  if (counterpartPinsForRef.has(padNumU)) {
-    return [padNumU];
+  if (/[_/+,]/.test(padNumU)) {
+    const parts = padNumU.split(/[_/+,]+/).map((p) => p.trim()).filter(Boolean);
+    if (parts.length > 1 && parts.every((p) => counterpartPinsForRef.has(p))) {
+      expandedLog.add(`${refU}.${padNumU}->[${parts.join(',')}]`);
+      return parts;
+    }
   }
-  const parts = padNumU.split(/[_/+,]+/).map((p) => p.trim()).filter(Boolean);
-  if (parts.length > 1 && parts.every((p) => counterpartPinsForRef.has(p))) {
-    expandedLog.add(`${refU}.${padNumU}->[${parts.join(',')}]`);
-    return parts;
+  // Separator-less compound pad token (e.g. "A1B12", "B1A12", "A4B9", "B4A9")
+  const alphaParts = padNumU.match(/[A-Z]+\d+/g);
+  if (
+    alphaParts &&
+    alphaParts.length > 1 &&
+    alphaParts.join('') === padNumU &&
+    alphaParts.every((p) => counterpartPinsForRef.has(p))
+  ) {
+    expandedLog.add(`${refU}.${padNumU}->[${alphaParts.join(',')}]`);
+    return alphaParts;
   }
   return [padNumU];
 }

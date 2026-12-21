@@ -362,6 +362,27 @@ export function summarizeCheckResult(result: unknown): {
   return { ok: true, violationCount: 0 };
 }
 
+const B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+/**
+ * Pure-JS RFC 4648 base64 encoder (zero Node Buffer / browser btoa dependency).
+ */
+export function uint8ArrayToBase64(bytes: Uint8Array): string {
+  let out = '';
+  const len = bytes.length;
+  for (let i = 0; i < len; i += 3) {
+    const b0 = bytes[i];
+    const b1 = i + 1 < len ? bytes[i + 1] : 0;
+    const b2 = i + 2 < len ? bytes[i + 2] : 0;
+    const triple = (b0 << 16) | (b1 << 8) | b2;
+    out += B64_CHARS[(triple >> 18) & 0x3f];
+    out += B64_CHARS[(triple >> 12) & 0x3f];
+    out += i + 1 < len ? B64_CHARS[(triple >> 6) & 0x3f] : '=';
+    out += i + 2 < len ? B64_CHARS[triple & 0x3f] : '=';
+  }
+  return out;
+}
+
 export async function serializeExportFile(
   raw: unknown,
   format: string,
@@ -375,20 +396,53 @@ export async function serializeExportFile(
       arrayBuffer?: () => Promise<ArrayBuffer>;
     };
     if (typeof blobLike.arrayBuffer === 'function' || typeof blobLike.text === 'function') {
-      const fileName = blobLike.name ?? `export.${format}`;
+      let fileName = blobLike.name ?? `export.${format}`;
       const sizeBytes = typeof blobLike.size === 'number' ? blobLike.size : 0;
-      if ((format === 'bom' || format === 'netlist' || format === 'pnp') && typeof blobLike.text === 'function') {
-        const text = await blobLike.text();
-        return { fileName, sizeBytes: sizeBytes || text.length, mimeType: blobLike.type, text };
-      }
+
       if (typeof blobLike.arrayBuffer === 'function') {
-        const buf = Buffer.from(await blobLike.arrayBuffer());
+        const bytes = new Uint8Array(await blobLike.arrayBuffer());
+        const isZip =
+          bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b;
+        const isPdf =
+          bytes.length >= 4 &&
+          bytes[0] === 0x25 &&
+          bytes[1] === 0x50 &&
+          bytes[2] === 0x44 &&
+          bytes[3] === 0x46;
+
+        if (isZip || isPdf || format === 'gerber' || format === 'pdf') {
+          if (isZip && (format === 'pnp' || format === 'bom') && !/\.(xlsx|zip)$/i.test(fileName)) {
+            fileName = `${fileName}.xlsx`;
+          }
+          if (format === 'gerber' && !/\.zip$/i.test(fileName)) {
+            fileName = `${fileName}.zip`;
+          }
+          return {
+            fileName,
+            sizeBytes: bytes.length || sizeBytes,
+            mimeType: blobLike.type,
+            isBinaryZip: isZip,
+            base64: uint8ArrayToBase64(bytes),
+          };
+        }
+
+        let text = '';
+        if (typeof TextDecoder === 'function') {
+          text = new TextDecoder('utf-8').decode(bytes);
+        } else if (typeof blobLike.text === 'function') {
+          text = await blobLike.text();
+        }
         return {
           fileName,
-          sizeBytes: sizeBytes || buf.length,
+          sizeBytes: bytes.length || sizeBytes,
           mimeType: blobLike.type,
-          base64: buf.toString('base64'),
+          text,
         };
+      }
+
+      if (typeof blobLike.text === 'function') {
+        const text = await blobLike.text();
+        return { fileName, sizeBytes: sizeBytes || text.length, mimeType: blobLike.type, text };
       }
     }
   }
