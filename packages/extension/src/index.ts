@@ -1,8 +1,8 @@
 import type { EdaRuntime } from './edaTypes.js';
-import { ExtensionBridgeClient } from './bridgeClient.js';
+import { ExtensionBridgeClient, getSharedBridgeState, peekSharedBridgeState } from './bridgeClient.js';
 import { resolveEdaRuntime } from './runtimeShim.js';
 
-export { ExtensionBridgeClient, type ExtensionBridgeClientOptions, type MinimalWebSocket } from './bridgeClient.js';
+export { ExtensionBridgeClient, getSharedBridgeState, peekSharedBridgeState, type ExtensionBridgeClientOptions, type MinimalWebSocket, type SharedBridgeState } from './bridgeClient.js';
 export { handleBridgeRequest, getEditorStatus } from './handlers.js';
 export { resolveEdaRuntime } from './runtimeShim.js';
 export type { EdaRuntime, EdaPinInfo, EdaComponentInfo, EdaDeviceSearchItem } from './edaTypes.js';
@@ -17,7 +17,10 @@ function getRuntime(): EdaRuntime {
 
 function getClient(): ExtensionBridgeClient {
   if (!globalClient) {
-    globalClient = new ExtensionBridgeClient({ eda: getRuntime() });
+    // Another extension context may already hold the live client.
+    const shared = peekSharedBridgeState(getRuntime());
+    globalClient = shared?.client ?? new ExtensionBridgeClient({ eda: getRuntime() });
+    getSharedBridgeState(getRuntime()).client = globalClient;
   }
   return globalClient;
 }
@@ -51,12 +54,17 @@ export async function eeMcpReconnect(): Promise<void> {
 }
 
 export function eeMcpDisconnect(): void {
-  globalClient?.disconnect();
+  (globalClient ?? peekSharedBridgeState(getRuntime())?.client)?.disconnect();
   showToast('EE MCP Bridge disconnected', 'info');
 }
 
 export function eeMcpShowStatus(): void {
-  const connected = globalClient?.isConnected() ?? false;
+  // Read the cross-context shared flag first: this menu handler may run in
+  // a context where globalClient was never set (the 2026-12-23 bug).
+  const shared = peekSharedBridgeState(getRuntime());
+  const connected = shared && shared.updatedAt > 0
+    ? shared.connected
+    : (globalClient?.isConnected() ?? false);
   showToast(
     connected ? 'EE MCP Bridge: Connected (ws://127.0.0.1:8765)' : 'EE MCP Bridge: Disconnected',
     connected ? 'success' : 'warn',

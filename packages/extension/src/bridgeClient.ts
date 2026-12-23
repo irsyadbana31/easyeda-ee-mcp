@@ -23,6 +23,64 @@ export interface ExtensionBridgeClientOptions {
   createWebSocket?: (url: string) => MinimalWebSocket;
 }
 
+/**
+ * Connection state shared across extension contexts.
+ *
+ * EasyEDA may evaluate the extension bundle in more than one JS context
+ * (e.g. the header-menu handler that runs Connect vs. the one that runs
+ * Show Status), so a module-level client/flag in one context is invisible
+ * to the other and Show Status wrongly reported "Disconnected" while the
+ * daemon held a live connection (measured 2026-12-23). Persist the state
+ * on both the host `eda` object and `globalThis`, whichever the contexts
+ * actually share, and read it back from either.
+ */
+export interface SharedBridgeState {
+  connected: boolean;
+  connectedAt: number | null;
+  lastCloseReason: string | null;
+  client: ExtensionBridgeClient | null;
+  updatedAt: number;
+}
+
+const SHARED_STATE_KEY = '__eeMcpBridgeState';
+
+function readSharedFrom(target: unknown): SharedBridgeState | null {
+  if (!target || (typeof target !== 'object' && typeof target !== 'function')) return null;
+  const v = (target as Record<string, unknown>)[SHARED_STATE_KEY];
+  return v && typeof v === 'object' ? (v as SharedBridgeState) : null;
+}
+
+function writeSharedTo(target: unknown, state: SharedBridgeState): void {
+  if (!target || (typeof target !== 'object' && typeof target !== 'function')) return;
+  try {
+    (target as Record<string, unknown>)[SHARED_STATE_KEY] = state;
+  } catch {
+    // Host object may be frozen/proxied; the other target may still work.
+  }
+}
+
+/** Existing shared state, or null. Does not create one. */
+export function peekSharedBridgeState(eda?: EdaRuntime): SharedBridgeState | null {
+  const fromEda = readSharedFrom(eda);
+  const fromGlobal = readSharedFrom(globalThis);
+  if (fromEda && fromGlobal && fromEda !== fromGlobal) {
+    return fromEda.updatedAt >= fromGlobal.updatedAt ? fromEda : fromGlobal;
+  }
+  return fromEda ?? fromGlobal;
+}
+
+/** Shared state, creating and attaching it to `eda` + `globalThis` if needed. */
+export function getSharedBridgeState(eda?: EdaRuntime): SharedBridgeState {
+  let state = peekSharedBridgeState(eda);
+  if (!state) {
+    state = { connected: false, connectedAt: null, lastCloseReason: null, client: null, updatedAt: 0 };
+  }
+  // Re-attach the winning object to both targets so contexts converge.
+  writeSharedTo(eda, state);
+  writeSharedTo(globalThis, state);
+  return state;
+}
+
 export class ExtensionBridgeClient {
   private readonly eda: EdaRuntime;
   private readonly url: string;
@@ -32,17 +90,37 @@ export class ExtensionBridgeClient {
   private readonly wsId = 'easyeda-ee-mcp-bridge';
   private socket: MinimalWebSocket | null = null;
   private connected = false;
+  private connectGeneration = 0;
 
   constructor(options: ExtensionBridgeClientOptions) {
     this.eda = options.eda;
     this.url = options.url ?? `ws://${DEFAULT_WS_HOST}:${DEFAULT_WS_PORT}`;
-    this.extensionVersion = options.extensionVersion ?? '0.1.0';
+    this.extensionVersion = options.extensionVersion ?? '0.1.1';
     this.authToken = options.authToken;
     this.createWebSocket = options.createWebSocket;
   }
 
   isConnected(): boolean {
+    // Prefer the cross-context shared flag: another context may hold the
+    // live socket while this instance never connected (Show Status case),
+    // or may have disconnected a socket this instance opened.
+    const shared = peekSharedBridgeState(this.eda);
+    if (shared && shared.updatedAt > 0) return shared.connected;
     return this.connected;
+  }
+
+  private setConnected(value: boolean, reason?: string): void {
+    this.connected = value;
+    const shared = getSharedBridgeState(this.eda);
+    shared.connected = value;
+    shared.updatedAt = Date.now();
+    shared.client = this;
+    if (value) {
+      shared.connectedAt = shared.updatedAt;
+      shared.lastCloseReason = null;
+    } else if (reason) {
+      shared.lastCloseReason = reason;
+    }
   }
 
   private async sendHello(sendFn: (data: string) => void): Promise<void> {
@@ -99,7 +177,8 @@ export class ExtensionBridgeClient {
   }
 
   async connect(): Promise<void> {
-    if (this.connected) return;
+    if (this.isConnected()) return;
+    const generation = ++this.connectGeneration;
 
     if (this.createWebSocket) {
       const ws = this.createWebSocket(this.url);
@@ -107,7 +186,7 @@ export class ExtensionBridgeClient {
 
       await new Promise<void>((resolve, reject) => {
         const handleOpen = async () => {
-          this.connected = true;
+          this.setConnected(true);
           try {
             await this.sendHello((d) => ws.send(d));
             resolve();
@@ -129,12 +208,13 @@ export class ExtensionBridgeClient {
         };
 
         const handleClose = () => {
-          this.connected = false;
+          if (generation !== this.connectGeneration) return;
+          this.setConnected(false, 'socket close');
           this.socket = null;
         };
 
         const handleError = (err: unknown) => {
-          this.connected = false;
+          if (generation === this.connectGeneration) this.setConnected(false, 'socket error');
           reject(err instanceof Error ? err : new Error(String(err)));
         };
 
@@ -189,11 +269,30 @@ export class ExtensionBridgeClient {
               if (settled) return;
               settled = true;
               clearTimeout(timer);
-              this.connected = true;
+              this.setConnected(true);
               void this.sendHello((d) => sysWs.send!(this.wsId, d)).then(
                 () => resolve(),
                 (err) => reject(err),
               );
+            },
+            // Close/error on the register tier (previously unhandled, so
+            // the connected flag could never fall when the socket died).
+            // Hosts that only accept 4 register args ignore these.
+            (ev?: unknown) => {
+              if (generation !== this.connectGeneration) return;
+              const wasSettled = settled;
+              settled = true;
+              clearTimeout(timer);
+              this.setConnected(false, `sys_WebSocket close${ev ? `: ${String(ev)}` : ''}`);
+              if (!wasSettled) reject(new Error('SYS_WebSocket closed before connect'));
+            },
+            (ev?: unknown) => {
+              if (generation !== this.connectGeneration) return;
+              const wasSettled = settled;
+              settled = true;
+              clearTimeout(timer);
+              this.setConnected(false, `sys_WebSocket error${ev ? `: ${String(ev)}` : ''}`);
+              if (!wasSettled) reject(new Error('SYS_WebSocket error before connect'));
             },
           );
         });
@@ -220,7 +319,7 @@ export class ExtensionBridgeClient {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
-          this.connected = true;
+          this.setConnected(true);
           void this.sendHello((d) => sock.send(d)).then(() => resolve(), reject);
         };
         sock.onmessage = (ev) => {
@@ -233,11 +332,12 @@ export class ExtensionBridgeClient {
           void this.onRawMessage(data, (d) => sock.send(d));
         };
         sock.onclose = () => {
-          this.connected = false;
+          if (generation !== this.connectGeneration) return;
+          this.setConnected(false, 'sysWs.create close');
           this.socket = null;
         };
         sock.onerror = (err) => {
-          this.connected = false;
+          if (generation === this.connectGeneration) this.setConnected(false, 'sysWs.create error');
           if (!settled) {
             settled = true;
             clearTimeout(timer);
@@ -255,7 +355,7 @@ export class ExtensionBridgeClient {
       this.socket = ws;
       await new Promise<void>((resolve, reject) => {
         const onOpen = () => {
-          this.connected = true;
+          this.setConnected(true);
           void this.sendHello((d) => ws.send(d)).then(() => resolve(), reject);
         };
         const onMessage = (ev: unknown) => {
@@ -268,11 +368,12 @@ export class ExtensionBridgeClient {
           void this.onRawMessage(data, (d) => ws.send(d));
         };
         const onClose = () => {
-          this.connected = false;
+          if (generation !== this.connectGeneration) return;
+          this.setConnected(false, 'WebSocket close');
           this.socket = null;
         };
         const onError = (err: unknown) => {
-          this.connected = false;
+          if (generation === this.connectGeneration) this.setConnected(false, 'WebSocket error');
           reject(err instanceof Error ? err : new Error(String(err)));
         };
         if (ws.addEventListener) {
@@ -301,7 +402,8 @@ export class ExtensionBridgeClient {
   }
 
   disconnect(): void {
-    this.connected = false;
+    this.connectGeneration++;
+    this.setConnected(false, 'disconnect');
     if (this.socket) {
       try {
         this.socket.close();

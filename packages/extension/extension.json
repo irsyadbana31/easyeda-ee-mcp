@@ -3,7 +3,7 @@
   "uuid": "ee4a20261209ee01a1b2c3d4e5f60708",
   "displayName": "EasyEDA EE MCP Bridge",
   "description": "Local WebSocket bridge for easyeda-ee-mcp with deterministic EE schematic layout and pin-exact readback.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "publisher": "easyeda-ee-mcp",
   "engines": {
     "eda": ">=3.2.0"

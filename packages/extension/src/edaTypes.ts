@@ -42,6 +42,10 @@ export interface EdaRuntime {
       url: string,
       onMessage: (ev: { data: string }) => void,
       onConnected?: () => void,
+      // Extra callbacks: ignored by hosts that only support 4 args,
+      // honoured by hosts that report close/error on the register tier.
+      onClose?: (ev?: unknown) => void,
+      onError?: (ev?: unknown) => void,
     ): void;
     create?(url: string): {
       onopen?: () => void;
