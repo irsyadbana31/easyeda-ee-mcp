@@ -5,6 +5,8 @@ import {
   ensureActiveSchematicPage,
   extractFootprintName,
   getEditorStatus,
+  mapDocumentType,
+  readCurrentDocInfo,
   resolveComponentField,
   resolveComponentValue,
   safeReadState,
@@ -219,54 +221,137 @@ export async function handleBridgeRequest(
         }
         throw new Error('Export format "pnp" API unavailable');
       }
-      if (format === 'netlist' && eda.sch_ManufactureData?.getNetlistFile) {
-        return {
-          format,
-          ...(await serializeExportFile(await eda.sch_ManufactureData.getNetlistFile(), 'netlist')),
-        };
+      if (format === 'netlist') {
+        const docInfo = await readCurrentDocInfo(eda).catch(() => null);
+        const docType = mapDocumentType(docInfo?.documentType);
+        const candidates: Array<{ name: string; fn?: () => Promise<unknown> }> =
+          docType === 'pcb'
+            ? [
+                {
+                  name: 'pcb_ManufactureData.getNetlistFile',
+                  fn: eda.pcb_ManufactureData?.getNetlistFile
+                    ? () => eda.pcb_ManufactureData!.getNetlistFile!('netlist')
+                    : undefined,
+                },
+                {
+                  name: 'sch_ManufactureData.getNetlistFile',
+                  fn: eda.sch_ManufactureData?.getNetlistFile
+                    ? () => eda.sch_ManufactureData!.getNetlistFile!('netlist')
+                    : undefined,
+                },
+              ]
+            : [
+                {
+                  name: 'sch_ManufactureData.getNetlistFile',
+                  fn: eda.sch_ManufactureData?.getNetlistFile
+                    ? () => eda.sch_ManufactureData!.getNetlistFile!('netlist')
+                    : undefined,
+                },
+                {
+                  name: 'pcb_ManufactureData.getNetlistFile',
+                  fn: eda.pcb_ManufactureData?.getNetlistFile
+                    ? () => eda.pcb_ManufactureData!.getNetlistFile!('netlist')
+                    : undefined,
+                },
+              ];
+        for (const cand of candidates) {
+          if (!cand.fn) continue;
+          try {
+            const raw = await cand.fn();
+            const serialized = await serializeExportFile(raw, 'netlist');
+            const hasData =
+              (typeof serialized.text === 'string' && serialized.text.trim().length > 0) ||
+              (typeof serialized.base64 === 'string' && serialized.base64.length > 0) ||
+              (typeof serialized.sizeBytes === 'number' && serialized.sizeBytes > 0);
+            if (hasData) {
+              return { format, source: cand.name, ...serialized };
+            }
+          } catch {
+            // Try next candidate
+          }
+        }
+        return { format, exported: false, error: 'Netlist export returned empty payload' };
       }
       if (format === 'pdf') {
+        const docInfo = await readCurrentDocInfo(eda).catch(() => null);
+        const docType = mapDocumentType(docInfo?.documentType);
         const apiPresent = {
           sch_ManufactureData: Boolean(eda.sch_ManufactureData),
+          getExportDocumentFile:
+            typeof eda.sch_ManufactureData?.getExportDocumentFile === 'function',
           getPdfFile: typeof eda.sch_ManufactureData?.getPdfFile === 'function',
+          pcbGetPdfFile: typeof eda.pcb_ManufactureData?.getPdfFile === 'function',
         };
-        if (!apiPresent.getPdfFile) {
+        const pdfCandidates: Array<{ name: string; fn?: () => Promise<unknown> }> =
+          docType === 'pcb'
+            ? [
+                {
+                  name: 'pcb_ManufactureData.getPdfFile',
+                  fn: eda.pcb_ManufactureData?.getPdfFile
+                    ? () => eda.pcb_ManufactureData!.getPdfFile!('pcb')
+                    : undefined,
+                },
+                {
+                  name: 'sch_ManufactureData.getPdfFile',
+                  fn: eda.sch_ManufactureData?.getPdfFile
+                    ? () => eda.sch_ManufactureData!.getPdfFile!()
+                    : undefined,
+                },
+              ]
+            : [
+                {
+                  name: 'sch_ManufactureData.getExportDocumentFile',
+                  fn: eda.sch_ManufactureData?.getExportDocumentFile
+                    ? () => eda.sch_ManufactureData!.getExportDocumentFile!('schematic', 'PDF')
+                    : undefined,
+                },
+                {
+                  name: 'sch_ManufactureData.getPdfFile',
+                  fn: eda.sch_ManufactureData?.getPdfFile
+                    ? () => eda.sch_ManufactureData!.getPdfFile!()
+                    : undefined,
+                },
+                {
+                  name: 'pcb_ManufactureData.getPdfFile',
+                  fn: eda.pcb_ManufactureData?.getPdfFile
+                    ? () => eda.pcb_ManufactureData!.getPdfFile!('pcb')
+                    : undefined,
+                },
+              ];
+        const available = pdfCandidates.filter((c) => typeof c.fn === 'function');
+        if (available.length === 0) {
           return {
             format: 'pdf',
             exported: false,
             apiPresent,
-            error: 'sch_ManufactureData.getPdfFile is unavailable on this runtime',
-            hint: 'Export PDF manually via EasyEDA Pro GUI (File -> Export -> PDF) if native getPdfFile fails on 4.1.128.',
+            error:
+              'sch_ManufactureData.getExportDocumentFile/getPdfFile is unavailable on this runtime',
+            hint: 'Export PDF manually via EasyEDA Pro GUI (File -> Export -> PDF) if native PDF export fails.',
           };
         }
-        try {
-          const serialized = await serializeExportFile(
-            await eda.sch_ManufactureData!.getPdfFile!(),
-            'pdf',
-          );
-          const hasData =
-            (typeof serialized.base64 === 'string' && serialized.base64.length > 0) ||
-            (typeof serialized.sizeBytes === 'number' && serialized.sizeBytes > 0) ||
-            (typeof serialized.text === 'string' && serialized.text.trim().length > 0);
-          if (!hasData) {
-            return {
-              format: 'pdf',
-              exported: false,
-              apiPresent,
-              error: 'sch_ManufactureData.getPdfFile returned empty payload',
-              hint: 'Export PDF manually via EasyEDA Pro GUI (File -> Export -> PDF) if native getPdfFile fails on 4.1.128.',
-            };
+        let lastErr = '';
+        for (const cand of available) {
+          try {
+            const serialized = await serializeExportFile(await cand.fn!(), 'pdf');
+            const hasData =
+              (typeof serialized.base64 === 'string' && serialized.base64.length > 0) ||
+              (typeof serialized.sizeBytes === 'number' && serialized.sizeBytes > 0) ||
+              (typeof serialized.text === 'string' && serialized.text.trim().length > 0);
+            if (hasData) {
+              return { format, exported: true, source: cand.name, ...serialized };
+            }
+            lastErr = `${cand.name} returned empty payload`;
+          } catch (err) {
+            lastErr = err instanceof Error ? err.message : String(err);
           }
-          return { format, exported: true, ...serialized };
-        } catch (err) {
-          return {
-            format: 'pdf',
-            exported: false,
-            apiPresent,
-            error: err instanceof Error ? err.message : String(err),
-            hint: 'Export PDF manually via EasyEDA Pro GUI (File -> Export -> PDF) if native getPdfFile fails on 4.1.128.',
-          };
         }
+        return {
+          format: 'pdf',
+          exported: false,
+          apiPresent,
+          error: lastErr || 'PDF export returned empty payload',
+          hint: 'Export PDF manually via EasyEDA Pro GUI (File -> Export -> PDF) if native PDF export fails.',
+        };
       }
       if (format === 'gerber' && eda.pcb_ManufactureData?.getGerberFile) {
         const serialized = await serializeExportFile(await eda.pcb_ManufactureData.getGerberFile(), 'gerber');

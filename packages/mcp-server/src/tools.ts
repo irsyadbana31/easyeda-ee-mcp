@@ -42,7 +42,8 @@ import {
   verifySchematic,
 } from '@easyeda-ee-mcp/ee-verifier';
 
-const VERIFIED_EASYEDA_VERSION = '4.1.128';
+const VERIFIED_EASYEDA_VERSIONS = ['4.1.128', '4.1.140'] as const;
+const VERIFIED_EASYEDA_VERSION_LABEL = VERIFIED_EASYEDA_VERSIONS.join(', ');
 import { BridgeError, type EasyEdaBridgeServer } from './bridgeServer.js';
 
 function jsonResult(data: unknown, isError: boolean = false) {
@@ -103,18 +104,18 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
       const versionStatus: 'ok' | 'mismatch' | 'unknown' =
         detectedVersion === null
           ? 'unknown'
-          : detectedVersion === VERIFIED_EASYEDA_VERSION
+          : (VERIFIED_EASYEDA_VERSIONS as readonly string[]).includes(detectedVersion)
             ? 'ok'
             : 'mismatch';
       const versionWarning =
         versionStatus === 'mismatch'
-          ? ` WARNING: detected EasyEDA Pro ${detectedVersion}, verified version is ${VERIFIED_EASYEDA_VERSION}; re-run dummy audit before touching production boards.`
+          ? ` WARNING: detected EasyEDA Pro ${detectedVersion}, verified versions are ${VERIFIED_EASYEDA_VERSION_LABEL}; re-run dummy audit before touching production boards.`
           : '';
       const eproDiskState = eproPath ? verifyEproSaveOnDisk(eproPath) : undefined;
       return jsonResult({
         ...status,
         versionCheck: {
-          verified: VERIFIED_EASYEDA_VERSION,
+          verified: VERIFIED_EASYEDA_VERSION_LABEL,
           detected: detectedVersion,
           status: versionStatus,
         },

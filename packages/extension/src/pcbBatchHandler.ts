@@ -319,14 +319,24 @@ async function runPostBatchHook(
   const t0 = Date.now();
   if (hook === 'rebuild_pours') {
     try {
-      if (eda.pcb_PrimitivePour?.rebuildAll) {
-        const res = await eda.pcb_PrimitivePour.rebuildAll();
+      const pourApi = eda.pcb_PrimitivePour;
+      const rebuildFn = pourApi?.rebuildAllCopperRegions
+        ? {
+            name: 'PCB_PrimitivePour.rebuildAllCopperRegions',
+            fn: pourApi.rebuildAllCopperRegions.bind(pourApi),
+          }
+        : pourApi?.rebuildAll
+          ? { name: 'PCB_PrimitivePour.rebuildAll', fn: pourApi.rebuildAll.bind(pourApi) }
+          : null;
+      if (rebuildFn) {
+        const res = await rebuildFn.fn();
         if (res !== false) {
+          const suffix = Array.isArray(res) ? ` (rebuilt=${res.length})` : '';
           return {
             hook,
             ok: true,
             status: 'ok',
-            detail: 'pours rebuilt via PCB_PrimitivePour.rebuildAll',
+            detail: `pours rebuilt via ${rebuildFn.name}${suffix}`,
             durationMs: Date.now() - t0,
           };
         }
@@ -334,7 +344,7 @@ async function runPostBatchHook(
           hook,
           ok: false,
           status: 'failed',
-          error: 'PCB_PrimitivePour.rebuildAll returned false',
+          error: `${rebuildFn.name} returned false`,
           durationMs: Date.now() - t0,
         };
       }
@@ -343,7 +353,7 @@ async function runPostBatchHook(
         ok: false,
         status: 'bridge-required',
         detail:
-          'PCB_PrimitivePour.rebuildAll unavailable on this runtime; invoke oaslananka easyeda_pcb_rebuild_copper({"confirmWrite": true})',
+          'PCB_PrimitivePour.rebuildAllCopperRegions/rebuildAll unavailable on this runtime; invoke oaslananka easyeda_pcb_rebuild_copper({"confirmWrite": true})',
         durationMs: Date.now() - t0,
       };
     } catch (err) {

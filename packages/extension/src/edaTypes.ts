@@ -259,6 +259,7 @@ export interface EdaRuntime {
   };
   pcb_PrimitivePour?: {
     getAll?(): Promise<unknown[]>;
+    rebuildAllCopperRegions?(): Promise<unknown>;
     rebuildAll?(): Promise<unknown>;
     delete?(ids: string | string[]): Promise<unknown>;
   };
@@ -274,14 +275,27 @@ export interface EdaRuntime {
     ): Promise<unknown>;
     delete?(ids: string | string[]): Promise<unknown>;
   };
+  sch_Document?: {
+    save?(): Promise<boolean>;
+    isModified?(): boolean | Promise<boolean>;
+    hasUnsavedChanges?(): boolean | Promise<boolean>;
+  };
+  pcb_Document?: {
+    save?(): Promise<boolean>;
+    isModified?(): boolean | Promise<boolean>;
+    hasUnsavedChanges?(): boolean | Promise<boolean>;
+  };
   sch_ManufactureData?: {
     getBomFile?(): Promise<unknown>;
-    getNetlistFile?(): Promise<unknown>;
+    getNetlistFile?(fileName?: string): Promise<unknown>;
+    getExportDocumentFile?(fileName?: string, fileType?: string): Promise<unknown>;
     getPdfFile?(): Promise<unknown>;
   };
   pcb_ManufactureData?: {
     getGerberFile?(): Promise<unknown>;
     getPickAndPlaceFile?(): Promise<unknown>;
     getCoordinateFile?(): Promise<unknown>;
+    getNetlistFile?(fileName?: string): Promise<unknown>;
+    getPdfFile?(fileName?: string): Promise<unknown>;
   };
 }

@@ -393,9 +393,13 @@ function buildRevertOps(
 async function runSchematicSaveHook(eda: EdaRuntime): Promise<SchBatchHookResult> {
   const t0 = Date.now();
   const candidates: Array<{ name: string; fn?: () => Promise<boolean> }> = [
-    { name: 'dmt_Schematic.save', fn: eda.dmt_Schematic?.save },
-    { name: 'dmt_EditorControl.saveDocument', fn: eda.dmt_EditorControl?.saveDocument },
-    { name: 'dmt_Project.save', fn: eda.dmt_Project?.save },
+    { name: 'sch_Document.save', fn: eda.sch_Document?.save?.bind(eda.sch_Document) },
+    { name: 'dmt_Schematic.save', fn: eda.dmt_Schematic?.save?.bind(eda.dmt_Schematic) },
+    {
+      name: 'dmt_EditorControl.saveDocument',
+      fn: eda.dmt_EditorControl?.saveDocument?.bind(eda.dmt_EditorControl),
+    },
+    { name: 'dmt_Project.save', fn: eda.dmt_Project?.save?.bind(eda.dmt_Project) },
   ];
   for (const cand of candidates) {
     if (typeof cand.fn === 'function') {

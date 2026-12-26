@@ -56,6 +56,18 @@ function pickMerged<T extends Record<string, unknown>>(
               merged[key] = (src[key] as Function).bind(val);
             }
           }
+        } else {
+          // Copy prototype methods on class instances (e.g. eda.sch_Document.save on 4.1.140)
+          let proto = Object.getPrototypeOf(val);
+          while (proto && proto !== Object.prototype) {
+            for (const key of Object.getOwnPropertyNames(proto)) {
+              if (key === 'constructor') continue;
+              if (merged[key] === undefined && typeof src[key] === 'function') {
+                merged[key] = (src[key] as Function).bind(val);
+              }
+            }
+            proto = Object.getPrototypeOf(proto);
+          }
         }
       }
     }
@@ -140,6 +152,8 @@ export function resolveEdaRuntime(explicitEda?: EdaRuntime): EdaRuntime {
     dmt_Project: dmtProject,
     dmt_Schematic: schDoc,
     dmt_Pcb: pcbDoc,
+    sch_Document: pickObj(roots, 'sch_Document', 'SCH_Document'),
+    pcb_Document: pickObj(roots, 'pcb_Document', 'PCB_Document'),
     lib_Device: pickObj(roots, 'lib_Device', 'LIB_Device'),
     sch_PrimitiveComponent: schComp,
     sch_PrimitiveWire: pickObj(roots, 'sch_PrimitiveWire', 'SCH_PrimitiveWire'),

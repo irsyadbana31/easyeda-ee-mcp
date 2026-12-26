@@ -657,17 +657,24 @@ export async function ensureActivePcbDocument(
 }
 
 export interface SaveCapabilitiesReport {
+  schDocumentSave?: boolean;
+  pcbDocumentSave?: boolean;
   dmtPcbSave: boolean;
   dmtSchematicSave: boolean;
   dmtEditorControlSaveDocument: boolean;
   dmtProjectSave: boolean;
   pcbRebuildPours: boolean;
+  pcbRebuildAllCopperRegions?: boolean;
   dirtyStateApiAvailable: boolean;
   dirty: boolean | null;
 }
 
 export async function probeSaveCapabilities(eda: EdaRuntime): Promise<SaveCapabilitiesReport> {
   const dirtyCandidates: Array<(() => boolean | Promise<boolean>) | undefined> = [
+    eda.pcb_Document?.isModified?.bind(eda.pcb_Document),
+    eda.pcb_Document?.hasUnsavedChanges?.bind(eda.pcb_Document),
+    eda.sch_Document?.isModified?.bind(eda.sch_Document),
+    eda.sch_Document?.hasUnsavedChanges?.bind(eda.sch_Document),
     eda.dmt_Pcb?.isModified?.bind(eda.dmt_Pcb),
     eda.dmt_Pcb?.hasUnsavedChanges?.bind(eda.dmt_Pcb),
     eda.dmt_Schematic?.isModified?.bind(eda.dmt_Schematic),
@@ -694,12 +701,21 @@ export async function probeSaveCapabilities(eda: EdaRuntime): Promise<SaveCapabi
     }
   }
 
+  const schDocumentSave = typeof eda.sch_Document?.save === 'function';
+  const pcbDocumentSave = typeof eda.pcb_Document?.save === 'function';
+  const pcbRebuildAllCopperRegions =
+    typeof eda.pcb_PrimitivePour?.rebuildAllCopperRegions === 'function';
+
   return {
+    schDocumentSave,
+    pcbDocumentSave,
     dmtPcbSave: typeof eda.dmt_Pcb?.save === 'function',
     dmtSchematicSave: typeof eda.dmt_Schematic?.save === 'function',
     dmtEditorControlSaveDocument: typeof eda.dmt_EditorControl?.saveDocument === 'function',
     dmtProjectSave: typeof eda.dmt_Project?.save === 'function',
-    pcbRebuildPours: typeof eda.pcb_PrimitivePour?.rebuildAll === 'function',
+    pcbRebuildPours:
+      pcbRebuildAllCopperRegions || typeof eda.pcb_PrimitivePour?.rebuildAll === 'function',
+    pcbRebuildAllCopperRegions,
     dirtyStateApiAvailable,
     dirty,
   };
@@ -720,13 +736,17 @@ export async function trySaveDocument(eda: EdaRuntime): Promise<TrySaveDocumentR
 
   const ordered: Array<{ name: string; fn?: () => Promise<boolean> }> = [];
   if (documentType === 'pcb') {
+    ordered.push({ name: 'pcb_Document.save', fn: eda.pcb_Document?.save?.bind(eda.pcb_Document) });
     ordered.push({ name: 'dmt_Pcb.save', fn: eda.dmt_Pcb?.save?.bind(eda.dmt_Pcb) });
   } else if (documentType === 'schematic') {
+    ordered.push({ name: 'sch_Document.save', fn: eda.sch_Document?.save?.bind(eda.sch_Document) });
     ordered.push({
       name: 'dmt_Schematic.save',
       fn: eda.dmt_Schematic?.save?.bind(eda.dmt_Schematic),
     });
   } else {
+    ordered.push({ name: 'sch_Document.save', fn: eda.sch_Document?.save?.bind(eda.sch_Document) });
+    ordered.push({ name: 'pcb_Document.save', fn: eda.pcb_Document?.save?.bind(eda.pcb_Document) });
     ordered.push({
       name: 'dmt_Schematic.save',
       fn: eda.dmt_Schematic?.save?.bind(eda.dmt_Schematic),

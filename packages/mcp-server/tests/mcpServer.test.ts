@@ -174,12 +174,12 @@ describe('MCP Server & WebSocket Bridge Integration', () => {
     expect(body.diffPairs[0].passed).toBe(true);
   });
 
-  it('reports ee_doctor versionCheck for 4.1.128, mismatch warning for 4.2.0, and unknown when disconnected', async () => {
+  it('reports ee_doctor versionCheck for 4.1.128 and 4.1.140, mismatch warning for 4.1.60, and unknown when disconnected', async () => {
     const disconn = parseToolJson(await client.callTool({ name: 'ee_doctor', arguments: {} })) as {
       versionCheck: { verified: string; detected: string | null; status: string };
     };
     expect(disconn.versionCheck).toEqual({
-      verified: '4.1.128',
+      verified: '4.1.128, 4.1.140',
       detected: null,
       status: 'unknown',
     });
@@ -191,7 +191,7 @@ describe('MCP Server & WebSocket Bridge Integration', () => {
       hint: string;
     };
     expect(mismatch.versionCheck).toEqual({
-      verified: '4.1.128',
+      verified: '4.1.128, 4.1.140',
       detected: '4.1.60',
       status: 'mismatch',
     });
@@ -220,11 +220,40 @@ describe('MCP Server & WebSocket Bridge Integration', () => {
       hint: string;
     };
     expect(okRes.versionCheck).toEqual({
-      verified: '4.1.128',
+      verified: '4.1.128, 4.1.140',
       detected: '4.1.128',
       status: 'ok',
     });
     expect(okRes.hint).not.toContain('WARNING');
+    wsOk.close();
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Connect with verified version 4.1.140 -> ok
+    const wsOk140 = new WebSocket(`ws://127.0.0.1:${boundPort}`);
+    await new Promise<void>((resolve, reject) => {
+      wsOk140.once('open', () => resolve());
+      wsOk140.once('error', reject);
+    });
+    wsOk140.send(
+      JSON.stringify({
+        type: 'hello',
+        extensionVersion: '0.1.1',
+        easyedaVersion: '4.1.140',
+        documentType: 'pcb',
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    wsClient = wsOk140;
+    const okRes140 = parseToolJson(await client.callTool({ name: 'ee_doctor', arguments: {} })) as {
+      versionCheck: { verified: string; detected: string | null; status: string };
+      hint: string;
+    };
+    expect(okRes140.versionCheck).toEqual({
+      verified: '4.1.128, 4.1.140',
+      detected: '4.1.140',
+      status: 'ok',
+    });
+    expect(okRes140.hint).not.toContain('WARNING');
   });
 
   it('computes schematic .asc vs PCB pad net parity inside ee_audit_live_pcb', async () => {
