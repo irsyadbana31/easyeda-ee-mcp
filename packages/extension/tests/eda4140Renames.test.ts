@@ -132,4 +132,78 @@ describe('EasyEDA Pro 4.1.140 API renames', () => {
     expect(nlRes.text).toContain('*NET*');
     expect(pcbGetNetlist).toHaveBeenCalledTimes(1);
   });
+
+  it('reports PRIMITIVE_NOT_FOUND on missing SCH/PCB IDs and API_UNAVAILABLE_ON_RUNTIME for junction/noconnect', async () => {
+    const schModify = vi.fn(async () => true);
+    const schDelete = vi.fn(async () => false);
+    const schEda: EdaRuntime = {
+      dmt_SelectControl: {
+        getCurrentDocumentInfo: async () => ({ documentType: 1, uuid: 'sch-1' }),
+      },
+      sch_PrimitiveText: {
+        getAll: async () => [{ getState_PrimitiveId: () => 't_real', getState_Content: () => 'hi' }],
+        modify: schModify,
+        delete: schDelete,
+      },
+    };
+
+    const modRes = (await handleBridgeRequest(schEda, 'schematic.batch_apply', {
+      ops: [{ index: 0, op: { op: 'modify_text', id: 't_missing', text: 'x' } }],
+    })) as { ok: boolean; results: Array<{ errorCode?: string; error?: string }> };
+    expect(modRes.ok).toBe(false);
+    expect(modRes.results[0].errorCode).toBe('PRIMITIVE_NOT_FOUND');
+    expect(schModify).not.toHaveBeenCalled();
+
+    const delRes = (await handleBridgeRequest(schEda, 'schematic.batch_apply', {
+      ops: [{ index: 0, op: { op: 'delete_primitives', kind: 'text', ids: ['t_missing'] } }],
+    })) as { ok: boolean; results: Array<{ errorCode?: string; error?: string }> };
+    expect(delRes.ok).toBe(false);
+    expect(delRes.results[0].errorCode).toBe('PRIMITIVE_NOT_FOUND');
+    expect(schDelete).not.toHaveBeenCalled();
+
+    const jRes = (await handleBridgeRequest(schEda, 'schematic.batch_apply', {
+      ops: [
+        { index: 0, op: { op: 'add_junction', x: 10, y: 20 } },
+        { index: 1, op: { op: 'add_noconnect', x: 30, y: 40 } },
+      ],
+      stopOnError: false,
+    })) as { ok: boolean; results: Array<{ errorCode?: string; error?: string }> };
+    expect(jRes.ok).toBe(false);
+    expect(jRes.results[0].errorCode).toBe('API_UNAVAILABLE_ON_RUNTIME');
+    expect(jRes.results[0].error).toContain('4.1.140');
+    expect(jRes.results[1].errorCode).toBe('API_UNAVAILABLE_ON_RUNTIME');
+    expect(jRes.results[1].error).toContain('4.1.140');
+
+    const pcbDelete = vi.fn(async () => {
+      throw new TypeError("Cannot read properties of undefined (reading 'length')");
+    });
+    const pcbModify = vi.fn(async () => true);
+    const pcbEda: EdaRuntime = {
+      dmt_SelectControl: {
+        getCurrentDocumentInfo: async () => ({ documentType: 3, uuid: 'pcb-1' }),
+      },
+      pcb_PrimitiveString: {
+        getAll: async () => [{ getState_PrimitiveId: () => 's_real', getState_Text: () => 'OK' }],
+        get: async (id: string) =>
+          id === 's_real' ? { getState_PrimitiveId: () => 's_real', getState_Text: () => 'OK' } : null,
+        delete: pcbDelete,
+        modify: pcbModify,
+      },
+    };
+    const pcbDelRes = await handlePcbBatchApply(pcbEda, {
+      ops: [{ op: 'delete_primitives', kind: 'string', ids: ['s_missing'] }],
+      confirmWrite: true,
+    });
+    expect(pcbDelRes.ok).toBe(false);
+    expect(pcbDelRes.results[0].error).toContain('PRIMITIVE_NOT_FOUND');
+    expect(pcbDelete).not.toHaveBeenCalled();
+
+    const pcbModRes = await handlePcbBatchApply(pcbEda, {
+      ops: [{ op: 'modify_text', id: 's_missing', text: 'NOPE' }],
+      confirmWrite: true,
+    });
+    expect(pcbModRes.ok).toBe(false);
+    expect(pcbModRes.results[0].error).toContain('PRIMITIVE_NOT_FOUND');
+    expect(pcbModify).not.toHaveBeenCalled();
+  });
 });

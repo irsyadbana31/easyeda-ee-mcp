@@ -233,4 +233,35 @@ describe('Phase 13.4 exportBundle', () => {
     expect(repPartial4L.verification.layerCountSource).toBe('auto_detected');
     expect(repPartial4L.errors.some((e) => e.includes('.G2'))).toBe(true);
   });
+
+  it('scopes live verification to requestedFormats so SCH pdf+netlist passes without Gerber/BOM/PnP', () => {
+    const outSch = makeTmp('ee-sch-subset-');
+    const pdfB64 = Buffer.from('%PDF-1.4\n%test\n').toString('base64');
+    const repSch = buildExportBundle({
+      outputDir: outSch,
+      source: 'live',
+      requestedFormats: ['pdf', 'netlist'],
+      payloads: [
+        { format: 'pdf', fileName: 'schematic.pdf', base64: pdfB64 },
+        { format: 'netlist', fileName: 'netlist.enet', text: '*NET*\n*END*\n' },
+      ],
+    });
+    expect(repSch.ok).toBe(true);
+    expect(repSch.verification.ok).toBe(true);
+    expect(repSch.errors).toEqual([]);
+
+    const outMissingGerb = makeTmp('ee-gerb-subset-');
+    const repMissingGerb = buildExportBundle({
+      outputDir: outMissingGerb,
+      source: 'live',
+      requestedFormats: ['gerber', 'pdf'],
+      payloads: [
+        { format: 'pdf', fileName: 'schematic.pdf', base64: pdfB64 },
+      ],
+    });
+    expect(repMissingGerb.ok).toBe(false);
+    expect(repMissingGerb.errors.some((e) => /Missing Gerber \.zip/i.test(e))).toBe(true);
+    expect(repMissingGerb.errors.some((e) => /Missing BOM CSV/i.test(e))).toBe(false);
+    expect(repMissingGerb.errors.some((e) => /Missing Pick-and-Place/i.test(e))).toBe(false);
+  });
 });

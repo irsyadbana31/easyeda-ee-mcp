@@ -1059,6 +1059,23 @@ export async function handlePcbBatchApply(
             });
             break;
           }
+          const getAllFn = (api as { getAll?: () => Promise<unknown[]> }).getAll;
+          if (typeof getAllFn === 'function') {
+            const allBefore = await getAllFn.call(api).catch(() => null);
+            if (Array.isArray(allBefore)) {
+              const existingIds = new Set<string>();
+              for (const entry of allBefore) {
+                const eid = extractPrimitiveId(entry);
+                if (eid) existingIds.add(eid);
+              }
+              const missingIds = op.ids.filter((id) => !existingIds.has(id));
+              if (missingIds.length > 0) {
+                throw new Error(
+                  `PRIMITIVE_NOT_FOUND: PCB ${op.kind} primitive(s) not found: ${missingIds.join(', ')}`,
+                );
+              }
+            }
+          }
           const res = await api.delete(op.ids);
           if (res === false) throw new Error(`delete(${op.kind}) returned false`);
           results.push({
@@ -1218,7 +1235,24 @@ export async function handlePcbBatchApply(
           let prevProps: Record<string, unknown> | null = null;
           if (pcbStr.get) {
             const cur = await pcbStr.get(op.id).catch(() => null);
-            if (cur) {
+            if (!cur) {
+              throw new Error(`PRIMITIVE_NOT_FOUND: PCB text primitive "${op.id}" not found`);
+            }
+            prevProps = {
+              text: safeReadState(cur, 'Text') ?? safeReadState(cur, 'Content'),
+              x: safeReadState(cur, 'X'),
+              y: safeReadState(cur, 'Y'),
+              rotation: safeReadState(cur, 'Rotation'),
+              mirror: safeReadState(cur, 'Mirror'),
+              layer: safeReadState(cur, 'Layer'),
+            };
+          } else if (typeof pcbStr.getAll === 'function') {
+            const allStrings = await pcbStr.getAll().catch(() => null);
+            if (Array.isArray(allStrings)) {
+              const cur = allStrings.find((s) => extractPrimitiveId(s) === op.id);
+              if (!cur) {
+                throw new Error(`PRIMITIVE_NOT_FOUND: PCB text primitive "${op.id}" not found`);
+              }
               prevProps = {
                 text: safeReadState(cur, 'Text') ?? safeReadState(cur, 'Content'),
                 x: safeReadState(cur, 'X'),

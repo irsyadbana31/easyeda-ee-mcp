@@ -401,6 +401,7 @@ export interface BuildExportBundleOptions {
   source: 'live' | 'existing_dir';
   sourceDir?: string;
   payloads?: LiveExportPayload[];
+  requestedFormats?: ExportBundleFormat[];
   layerCount?: 2 | 4;
   generateJlcCsv?: boolean;
   baselineDir?: string;
@@ -499,10 +500,27 @@ export function buildExportBundle(opts: BuildExportBundleOptions): ExportBundleR
     }
   }
 
-  const verification = verifyJlcpcbExportDir(
+  const rawVerification = verifyJlcpcbExportDir(
     outDir,
     opts.layerCount !== undefined ? { layerCount: opts.layerCount } : {},
   );
+  let verification = rawVerification;
+  if (opts.source === 'live' && opts.requestedFormats && opts.requestedFormats.length > 0) {
+    const reqSet = new Set(opts.requestedFormats);
+    const filteredErrors = rawVerification.errors.filter((err) => {
+      if (!reqSet.has('gerber') && /Missing Gerber \.zip/i.test(err)) return false;
+      if (!reqSet.has('bom') && /Missing BOM CSV/i.test(err)) return false;
+      if (!reqSet.has('pnp') && /Missing Pick-and-Place/i.test(err)) return false;
+      return true;
+    });
+    if (filteredErrors.length !== rawVerification.errors.length) {
+      verification = {
+        ...rawVerification,
+        ok: filteredErrors.length === 0,
+        errors: filteredErrors,
+      };
+    }
+  }
   if (!verification.ok) {
     errors.push(...verification.errors);
   }

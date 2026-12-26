@@ -680,6 +680,15 @@ export async function handleSchBatchApply(
                 capturedById.set(eid, entry);
               }
             }
+            const missingIds = op.ids.filter((id) => !capturedById.has(id));
+            if (missingIds.length === op.ids.length) {
+              throw Object.assign(
+                new Error(
+                  `Schematic ${op.kind} primitive(s) not found on current sheet: ${missingIds.join(', ')}`,
+                ),
+                { errorCode: 'PRIMITIVE_NOT_FOUND' },
+              );
+            }
           }
 
           const delOutcome = await invokePrimitiveDelete(api, op.ids, capturedById);
@@ -1143,8 +1152,16 @@ export async function handleSchBatchApply(
           }
           let prevRaw: unknown;
           if (typeof textApi.getAll === 'function') {
-            const allTexts = await textApi.getAll().catch(() => []);
-            prevRaw = allTexts.find((t) => extractPrimitiveId(t) === op.id);
+            const allTexts = await textApi.getAll().catch(() => null);
+            if (Array.isArray(allTexts)) {
+              prevRaw = allTexts.find((t) => extractPrimitiveId(t) === op.id);
+              if (!prevRaw) {
+                throw Object.assign(
+                  new Error(`Schematic text primitive "${op.id}" not found on current sheet`),
+                  { errorCode: 'PRIMITIVE_NOT_FOUND' },
+                );
+              }
+            }
           }
           const prevProps: Record<string, unknown> = {};
           if (prevRaw) {
@@ -1200,7 +1217,12 @@ export async function handleSchBatchApply(
         case 'add_junction': {
           const jApi = eda.sch_PrimitiveJunction;
           if (!jApi?.create) {
-            throw new Error('EasyEDA sch_PrimitiveJunction.create API unavailable');
+            throw Object.assign(
+              new Error(
+                'EasyEDA sch_PrimitiveJunction.create API unavailable (EasyEDA Pro 4.1.140 does not expose eda.sch_PrimitiveJunction; wire intersections auto-connect or place junctions in GUI)',
+              ),
+              { errorCode: 'API_UNAVAILABLE_ON_RUNTIME' },
+            );
           }
           const created = await jApi.create(op.x, op.y);
           expectedDelta.junction += 1;
@@ -1231,7 +1253,12 @@ export async function handleSchBatchApply(
         case 'add_noconnect': {
           const ncApi = eda.sch_PrimitiveNoConnect;
           if (!ncApi?.create) {
-            throw new Error('EasyEDA sch_PrimitiveNoConnect.create API unavailable');
+            throw Object.assign(
+              new Error(
+                'EasyEDA sch_PrimitiveNoConnect.create API unavailable (EasyEDA Pro 4.1.140 does not expose eda.sch_PrimitiveNoConnect; place no-connect markers in GUI or update ERC pin rules)',
+              ),
+              { errorCode: 'API_UNAVAILABLE_ON_RUNTIME' },
+            );
           }
           const created = await ncApi.create(op.x, op.y);
           expectedDelta.noconnect += 1;

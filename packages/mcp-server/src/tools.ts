@@ -892,8 +892,10 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
         const mode = source ?? (sourceDir ? 'existing_dir' : 'live');
         const payloads: LiveExportPayload[] = [];
 
+        let requestedFormats: ExportBundleFormat[] | undefined;
+
         if (mode === 'live') {
-          const requestedFormats: ExportBundleFormat[] =
+          requestedFormats =
             formats && formats.length > 0 ? formats : ['gerber', 'bom', 'pnp', 'netlist', 'pdf'];
           for (const fmt of requestedFormats) {
             try {
@@ -936,6 +938,7 @@ export function registerTools(server: McpServer, bridge: EasyEdaBridgeServer): v
           source: mode,
           sourceDir,
           payloads,
+          ...(requestedFormats ? { requestedFormats } : {}),
           layerCount,
           generateJlcCsv,
           baselineDir,
